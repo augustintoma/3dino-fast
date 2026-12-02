@@ -36,6 +36,25 @@ def _make_bool_str(b: bool) -> str:
     return "yes" if b else "no"
 
 
+def preprocessing_cache_dir(cache_path: Optional[str], task: str, dataset_name: str, **settings) -> Optional[str]:
+    """Return a subdirectory of cache_path scoped to a task, dataset, and preprocessing settings.
+
+    MONAI PersistentDataset keys cache files only on the datalist entry, so changing flags like
+    --image-size or --resize-scale while reusing --cache-dir silently loads stale tensors.
+    """
+    if cache_path is None:
+        return None
+
+    def _clean(val) -> str:
+        return "".join(c if c.isascii() and (c.isalnum() or c in "._-") else "_" for c in str(val))
+
+    parts = [_clean(task), _clean(dataset_name)]
+    parts.extend(f"{_clean(k)}={_clean(settings[k])}" for k in sorted(settings))
+    scoped_dir = os.path.join(cache_path, "-".join(parts))
+    logger.info(f"preprocessing cache dir: {scoped_dir}")
+    return scoped_dir
+
+
 def _make_sample_transform(image_transform: Optional[Callable] = None, target_transform: Optional[Callable] = None):
     def transform(sample):
         image, target = sample
@@ -150,10 +169,10 @@ def make_segmentation_dataset_3d(
     if len(train_datalist) < batch_size:
         logger.info(f"copying train samples to match batch size: {batch_size:,d}")
         copied_datalist = []
-        for i in range(batch_size // len(train_datalist)):
+        n_repeats = -(-batch_size // len(train_datalist))
+        for _ in range(n_repeats):
             copied_datalist.extend(deepcopy(train_datalist))
-        assert len(copied_datalist) == batch_size
-        train_datalist = copied_datalist
+        train_datalist = copied_datalist[:batch_size]
 
     if is_precached_datalist(train_datalist):
         logger.info("Detected precached .npy segmentation manifest; using FastNpyDictDataset.")

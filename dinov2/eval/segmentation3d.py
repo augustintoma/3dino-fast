@@ -3,7 +3,7 @@
 # This code is licensed under the CC BY-NC-ND 4.0 license
 # found in the LICENSE file in the root directory of this source tree.
 
-from dinov2.data.loaders import make_segmentation_dataset_3d
+from dinov2.data.loaders import make_segmentation_dataset_3d, preprocessing_cache_dir
 from dinov2.data import SamplerType, make_data_loader
 from dinov2.eval.segmentation_3d.segmentation_heads import UNETRHead, LinearDecoderHead, ViTAdapterUNETRHead
 from dinov2.eval.setup import get_args_parser, setup_and_build_model_3d
@@ -134,11 +134,20 @@ def val_iter(model, batch, metric, image_size, batch_size, overlap=0.5, autocast
 def do_finetune(feature_model, autocast_dtype, args):
 
     # get transforms, dataset, dataloaders
+    min_int = -1.0
     train_transforms, val_transforms = make_transforms(
         args.dataset_name,
         args.image_size,
         args.resize_scale,
-        min_int=-1.0
+        min_int=min_int
+    )
+    cache_dir = preprocessing_cache_dir(
+        args.cache_dir,
+        "seg",
+        args.dataset_name,
+        image_size=args.image_size,
+        resize_scale=args.resize_scale,
+        min_int=min_int,
     )
     train_ds, val_ds, test_ds, input_channels, num_classes = make_segmentation_dataset_3d(
         args.dataset_name,
@@ -146,7 +155,7 @@ def do_finetune(feature_model, autocast_dtype, args):
         args.base_data_dir,
         train_transforms,
         val_transforms,
-        args.cache_dir,
+        cache_dir,
         args.batch_size
     )
     train_loader = make_data_loader(

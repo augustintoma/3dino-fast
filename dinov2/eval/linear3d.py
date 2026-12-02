@@ -19,6 +19,7 @@ from torch.nn.parallel import DistributedDataParallel
 from fvcore.common.checkpoint import Checkpointer, PeriodicCheckpointer
 
 from dinov2.data import SamplerType, make_data_loader, make_classification_dataset_3d
+from dinov2.data.loaders import preprocessing_cache_dir
 from dinov2.data.transforms import make_classification_transform_3d
 import dinov2.distributed as distributed
 from dinov2.eval.metrics import MetricType, build_metric
@@ -468,14 +469,18 @@ def run_eval_linear(
     seed = 0
 
     # transforms, datasets, metric
-    train_transform, val_transform = make_classification_transform_3d(dataset_name, image_size, min_int=-1.0)
+    min_int = -1.0
+    train_transform, val_transform = make_classification_transform_3d(dataset_name, image_size, min_int=min_int)
+    cache_path = preprocessing_cache_dir(
+        data_cache_path, "cls", dataset_name, image_size=image_size, min_int=min_int
+    )
     train_dataset, val_dataset, test_dataset, num_classes = make_classification_dataset_3d(
         dataset_name=dataset_name,
         dataset_percent=dataset_percent,
         base_directory=base_data_dir,
         train_transforms=train_transform,
         val_transforms=val_transform,
-        cache_path=data_cache_path,
+        cache_path=cache_path,
         dataset_seed=dataset_seed,
     )
     metric = build_metric(MetricType.MEAN_ACCURACY, num_classes=num_classes, ks=(1,))

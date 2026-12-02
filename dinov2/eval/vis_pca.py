@@ -120,17 +120,18 @@ def get_pca_feat_vector(
     return pca_feat_vector, patch_num
 
 
+def random_select_time(x):
+    # if time axis exists, select a random time slice
+    if x.shape[0] > 1:
+        t = torch.randint(0, x.shape[0], (1,)).item()
+        x = x[t:t + 1]
+    return x
+
+
 @torch.inference_mode()
 def visualize(args):
     # get pretrained model
     model, autocast_dtype = setup_and_build_model_3d(args)
-
-    def random_select_time(x):
-        # if time axis exists, select random time slice
-        if x.shape[0] > 1:
-            t = torch.randint(0, x.shape[0] - 1).item()
-            x = x[t:t + 1]
-        return x
 
     if args.input_type == 'resize':
         resize_transform = Resize((96, 96, 96))
