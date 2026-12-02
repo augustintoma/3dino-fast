@@ -53,6 +53,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -274,8 +275,8 @@ class LocalWindowSampler(Sampler):
     window. A chunk that enters the window joins the pass that is under way, and a chunk that leaves is dropped
     from the rest of it. While the window is empty the sampler waits.
 
-    The sampler writes how many samples it drew from each chunk to <window>/usage/. That is how the copier knows
-    when the volumes of a chunk have been used often enough to make room for others.
+    The sampler writes volume draws and crop-set counts to <window>/usage/. The copier uses the volume draws
+    to decide when a chunk has been read often enough to make room for others.
 
     Args:
         layout: Layout of the window directory.
@@ -285,18 +286,20 @@ class LocalWindowSampler(Sampler):
         step: Number of shares (default: number of training processes on the machine).
         samples_per_draw: Number of training samples made from each volume that is drawn.
         refresh: Seconds between two looks at the window.
+        copier: Copier subprocess started by this rank, if any.
     """
 
     report_every = 5.0  # seconds between two updates of the usage file
     stale_after = 300.0  # seconds without a sign of the copier before a warning
 
-    def __init__(self, *, layout, index, seed=0, start=None, step=None, samples_per_draw=1, refresh=2.0):
+    def __init__(self, *, layout, index, seed=0, start=None, step=None, samples_per_draw=1, refresh=2.0, copier=None):
         self.layout = layout
         self.index = index
         self._seed = seed
         self._start = distributed.get_local_rank() if start is None else start
         self._step = distributed.get_local_size() if step is None else step
         self._samples_per_draw = samples_per_draw
+        self._copier = copier
         self._refresh = refresh
         self._drawn = np.zeros(layout.n_chunks, dtype=np.int64)
         self._usage_file = os.path.join(
@@ -306,7 +309,7 @@ class LocalWindowSampler(Sampler):
         self._checked = False
 
     def __iter__(self):
-        generator = np.random.default_rng([self._seed, self._start])
+        generator = np.random.default_rng([self._seed, distributed.get_global_rank()])
         window = {}
         pending = np.empty(0, dtype=np.int64)
         position = 0
@@ -326,7 +329,7 @@ class LocalWindowSampler(Sampler):
                 pending, position = generator.permutation(self._share(list(window), or_all=True)), 0
             volume = int(pending[position])
             position += 1
-            self._drawn[self.index.chunk_of[volume]] += self._samples_per_draw
+            self._drawn[self.index.chunk_of[volume]] += 1
             yield volume
 
     def _share(self, chunks, or_all=False):
@@ -363,6 +366,8 @@ class LocalWindowSampler(Sampler):
 
     def _read(self):
         """{chunk: serial number of its stay} of the chunks of the window that hold volumes of this dataset."""
+        if self._copier is not None and self._copier.poll() not in (None, 0):
+            raise RuntimeError(f"local window copier failed for {self.layout.root}; see the copier log")
         window = read_window(self.layout)
         if window is None:
             return {}
@@ -387,14 +392,16 @@ class LocalWindowSampler(Sampler):
             self._next_complaint = time.monotonic() + self.stale_after
 
     def _report(self, window):
-        """Writes the number of samples drawn from every chunk of the window (only of this stay of the chunk)."""
+        """Reports volume draws and crop sets produced during each chunk's current stay."""
         if time.monotonic() < self._next_report:
             return
         self._next_report = time.monotonic() + self.report_every
-        uses = {f"{chunk}:{serial}": int(self._drawn[chunk]) for chunk, serial in window.items() if self._drawn[chunk]}
+        draws = {f"{chunk}:{serial}": int(self._drawn[chunk]) for chunk, serial in window.items() if self._drawn[chunk]}
+        crop_sets = {stay: count * self._samples_per_draw for stay, count in draws.items()}
         try:
             os.makedirs(os.path.dirname(self._usage_file), exist_ok=True)
-            _write_json(self._usage_file, {"sources": self.index.fingerprint, "uses": uses})
+            # A standalone copier from an older checkout reads "uses" to decide when to evict.
+            _write_json(self._usage_file, {"sources": self.index.fingerprint, "uses": draws, "crop_sets": crop_sets})
         except OSError as error:  # the copier then keeps the chunks longer, which is no reason to stop training
             self._complain(f"could not write {self._usage_file}: {error}")
 
@@ -471,17 +478,14 @@ class WindowCopier:
         self.sources = list(sources)
         self.index = WindowIndex(self.sources, layout.n_chunks)
         self.reuse = float(reuse)
+        if self.reuse < 0:
+            raise ValueError("train.local_window.reuse must be nonnegative")
         self.grace = float(grace)
         self.threads = max(1, int(threads))
         self.stopping = threading.Event()
         for name in ("chunks", "usage"):
             os.makedirs(os.path.join(layout.root, name), exist_ok=True)
-        self._lock = open(os.path.join(layout.root, "copier.lock"), "a+")
-        try:
-            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            self._lock.close()
-            raise WindowInUse(f"another copier is filling {layout.root}") from None
+        self._lock = self._acquire_lock()
         layout.check(create=True)
         self._pool = ThreadPoolExecutor(self.threads)
         self._chunks = [chunk for chunk in range(layout.n_chunks) if len(self.index.members(chunk))]
@@ -496,7 +500,7 @@ class WindowCopier:
         self._next_heartbeat = 0.0
         self._next_log = time.monotonic() + self.log_every
         self._counts = {"in": 0, "bytes": 0, "seconds": 0.0, "out": 0, "uses": 0.0, "failed": 0}
-        self.waiting_for = None  # why the last step copied nothing: "room", "nothing" (left to copy), or None
+        self.waiting_for = None  # "room" in the window, "disk" space, "nothing" left to copy, or None
         self._state = self._restore(seed)
         self.budget = int(budget_bytes) or self.used() + int(0.9 * shutil.disk_usage(layout.root).free)
         self._publish()
@@ -505,10 +509,45 @@ class WindowCopier:
             f"{len(self._active)} chunks there, may use {self.budget / _GIB:.1f} GiB"
         )
 
+    def _acquire_lock(self):
+        """Claim the window or check whether its running copier serves this datalist."""
+        path = os.path.join(self.layout.root, "copier.lock")
+        lock = open(path, "a+")
+        deadline = time.monotonic() + self.heartbeat
+        try:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    lock.seek(0)
+                    # Older standalone copiers only publish their datalist in window.json.
+                    owner = lock.read().strip() or (read_window(self.layout) or {}).get("sources")
+                    if owner:
+                        if owner != self.index.fingerprint:
+                            raise ValueError(
+                                f"another copier is filling {self.layout.root} for a different datalist; "
+                                "stop that copier or select another train.local_window.dir"
+                            ) from None
+                        raise WindowInUse(f"another copier is filling {self.layout.root}") from None
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"{path} is held without a published datalist") from None
+                    time.sleep(0.1)
+            # Identify the owner before the potentially long scan that replaces the previous window manifest.
+            lock.truncate(0)
+            lock.write(self.index.fingerprint)
+            lock.flush()
+            return lock
+        except BaseException:
+            lock.close()
+            raise
+
     def close(self):
         self.stopping.set()
         self._pool.shutdown(wait=True)
-        self._lock.close()
+        if not self._lock.closed:
+            self._lock.truncate(0)
+            self._lock.close()
 
     def used(self):
         """Bytes of the chunk directories."""
@@ -623,7 +662,8 @@ class WindowCopier:
             path = os.path.join(directory, name)
             usage = _read_json(path)
             counted = False
-            if usage and usage.get("sources") == self.index.fingerprint:
+            # Older reports only recorded crop sets, which cannot tell us how many volumes were drawn.
+            if usage and usage.get("sources") == self.index.fingerprint and "crop_sets" in usage:
                 for stay, samples in usage.get("uses", {}).items():
                     if stay in stays:
                         drawn[stays[stay]] += samples
@@ -635,7 +675,7 @@ class WindowCopier:
                 pass
         return {chunk: samples / len(self.index.members(chunk)) for chunk, samples in drawn.items()}
 
-    def step(self):
+    def step(self, allow_retirement=True):
         """
         One round: removes what is due, makes room, and copies the next chunks that fit (as many as it takes to
         keep every thread busy: one large chunk, or many small ones).
@@ -659,6 +699,7 @@ class WindowCopier:
         self._stat([chunk for chunk, _ in candidates if chunk not in self._retired])
         active = sum(self._bytes[chunk] for chunk in self._active)
         used, free = self.used(), shutil.disk_usage(self.layout.root).free
+        capacity = min(self.budget, max(0, used + free - int(_GIB / 16)))
         group, need, present, uses = [], 0, 0, None
         for chunk, place in candidates:
             if chunk in self._retired:
@@ -679,20 +720,19 @@ class WindowCopier:
             # A chunk that left the window is removed `grace` seconds later. So look that far ahead: make room
             # for what will be copied in the meantime as well, and for one chunk more, so that the copier does
             # not wait for a removal. At most half of the window is given up for that.
-            wanted = min(need + more + self._rate * self.grace, self.budget / 2)
-            room = self.budget - active - present
-            if room < wanted:
+            wanted = max(need, min(need + more + self._rate * self.grace, capacity / 2))
+            room = capacity - active - present
+            if allow_retirement and room < wanted and need <= capacity:
                 uses = self._uses() if uses is None else uses
                 active -= self._retire(room, wanted, need, uses)
-            if used + need > self.budget or need + _GIB / 16 > free:
-                self.waiting_for = "room"
+            if used + need > capacity:
+                self.waiting_for = "disk" if capacity < self.budget else "room"
                 break
             self.waiting_for = None
             group.append((chunk, place))
         if group:
             self._publish()  # the samplers have to know which chunks left before the copies take their time
-            self._copy(group)
-            progressed = True
+            progressed = self._copy(group) or progressed
         self._publish()
         self._log()
         return progressed
@@ -730,12 +770,19 @@ class WindowCopier:
                 if name not in present and source in self._sizes[chunk]
             ]
         started = time.monotonic()
-        copied = sum(self._pool.map(lambda job: self._copy_or_give_up(*job), jobs))
+        copied = 0
+        for size, failed in self._pool.map(lambda job: self._copy_or_give_up(*job), jobs):
+            copied += size
+            self._counts["failed"] += failed
         if self.stopping.is_set():
-            return
+            return False
+        added = 0
         for chunk, place in group:
-            self._bytes[chunk] = sum(self._scan(chunk).values())
-            self._active[chunk] = self._serial(self._state)
+            present = self._scan(chunk)
+            self._bytes[chunk] = sum(present.values())
+            if present.keys() & self._files(chunk).keys():
+                self._active[chunk] = self._serial(self._state)
+                added += 1
             del self._sizes[chunk]
             if place is None:
                 self._unfinished.remove(chunk)
@@ -744,25 +791,28 @@ class WindowCopier:
         seconds = max(time.monotonic() - started, 1e-6)
         if copied:
             self._rate = copied / seconds if not self._rate else 0.5 * self._rate + 0.5 * copied / seconds
-        self._counts["in"] += len(group)
+        if not self._active and not self._retired:
+            raise RuntimeError("no source cache files could be copied; populate the source cache before training")
+        self._counts["in"] += added
         self._counts["bytes"] += copied
         self._counts["seconds"] += seconds
+        return added > 0
 
     def _copy_or_give_up(self, source, target):
-        """Copies a file, with two more attempts if the storage fails. Returns the bytes copied, 0 if none."""
+        """Copies a file with up to two retries. Returns the byte count and the number of failures."""
         for pause in (1.0, 5.0, None):
+            if self.stopping.is_set():
+                return 0, 0
             try:
-                return _copy_file(source, target, self.stopping)
+                return _copy_file(source, target, self.stopping), 0
             except OSError as error:
                 if self.stopping.is_set():
-                    return 0
+                    return 0, 0
                 if pause is None:
                     # training reads this volume from the cache, and fails there if the file is really gone
                     logger.warning(f"local window: could not copy {source}: {error}")
-                    self._counts["failed"] += 1
-                    return 0
+                    return 0, 1
                 self.stopping.wait(pause)
-        return 0
 
     def _publish(self):
         """Tells the samplers which chunks are in the window, and keeps the place in the order of the chunks."""
@@ -774,7 +824,10 @@ class WindowCopier:
             self._published = window
             self._next_heartbeat = time.monotonic() + self.heartbeat
         elif time.monotonic() >= self._next_heartbeat:
-            os.utime(path)
+            try:
+                os.utime(path)
+            except FileNotFoundError:
+                _write_json(path, window)
             self._next_heartbeat = time.monotonic() + self.heartbeat
         for chunk, due in self._retired.items():
             if due is None:
@@ -798,30 +851,50 @@ class WindowCopier:
                 f"{counts['bytes'] / _GIB / max(counts['seconds'], 1e-6):.2f} GiB/s)"
             )
         if counts["out"]:
-            message += f"; {counts['out']} out after {counts['uses'] / counts['out']:.1f} uses per volume"
+            message += f"; {counts['out']} out after {counts['uses'] / counts['out']:.1f} draws per volume"
         if counts["failed"]:
             message += f"; {counts['failed']} files could not be copied"
         if self.waiting_for == "room" and not counts["in"]:
             message += f"; full, waiting for training to use the volumes {self.reuse:g} time(s)"
+        if self.waiting_for == "disk" and not counts["in"]:
+            message += "; waiting for space on the local disk"
         logger.info(message)
         self._counts = dict.fromkeys(counts, 0)
         self._next_log = time.monotonic() + self.log_every
 
-    def run(self, exit_when_full=False, pause=1.0, should_stop=lambda: False):
+    def run(self, exit_when_full=False, pause=1.0, should_stop=None):
         """
         Copies and removes chunks until it is told to stop.
 
         Args:
             exit_when_full: Return when nothing more fits, or when the whole cache is in the window.
             pause: Seconds to wait when there is nothing to do.
-            should_stop: Called between two steps; the copier returns when it is true.
+            should_stop: Optional parent check, polled during copying and retry waits.
         """
-        while not (self.stopping.is_set() or should_stop()):
-            if self.step():
-                continue
-            if exit_when_full and not self._retired:
-                break
-            self.stopping.wait(pause)
+        finished = threading.Event()
+
+        def watch_parent():
+            while not finished.is_set():
+                if should_stop():
+                    self.stopping.set()
+                    return
+                finished.wait(0.25)
+
+        watcher = None
+        if should_stop is not None:
+            watcher = threading.Thread(target=watch_parent, daemon=True)
+            watcher.start()
+        try:
+            while not self.stopping.is_set():
+                if self.step(allow_retirement=not exit_when_full):
+                    continue
+                if exit_when_full and not self._retired:
+                    break
+                self.stopping.wait(pause)
+        finally:
+            finished.set()
+            if watcher is not None:
+                watcher.join()
         self._next_log = 0.0
         self._log()
 
@@ -836,13 +909,15 @@ def start_copier(cfg):
     """
     root = os.path.abspath(cfg.train.local_window.dir)
     os.makedirs(root, exist_ok=True)
-    config_file = os.path.join(root, "copier-config.yaml")
-    OmegaConf.save(config=cfg, f=config_file)
     repository = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     environment = dict(os.environ)
     environment["PYTHONPATH"] = os.pathsep.join(filter(None, [repository, environment.get("PYTHONPATH")]))
-    command = [sys.executable, os.path.abspath(__file__), "--config-file", config_file, "--parent", str(os.getpid())]
-    process = subprocess.Popen(command, env=environment)
+    command = [sys.executable, os.path.abspath(__file__), "--config-file", "-", "--parent", str(os.getpid())]
+    # Concurrent launches for different datalists must each read their own configuration.
+    with tempfile.TemporaryFile(mode="w+") as config_file:
+        OmegaConf.save(config=cfg, f=config_file)
+        config_file.seek(0)
+        process = subprocess.Popen(command, stdin=config_file, env=environment)
     atexit.register(process.terminate)
     return process
 
@@ -874,7 +949,7 @@ def main(args):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", stream=sys.stdout)
     cfg = OmegaConf.merge(
         OmegaConf.create(dinov2_default_config_3d),
-        OmegaConf.load(args.config_file),
+        OmegaConf.load(sys.stdin if args.config_file == "-" else args.config_file),
         OmegaConf.from_cli(args.opts or []),
     )
     if args.cache_dir is not None:
@@ -898,12 +973,15 @@ def main(args):
     except WindowInUse as error:
         logger.info(f"local window: {error}, nothing to do here")
         return 0
+    except ValueError as error:
+        logger.error("local window: %s", error)
+        return 2
     # stop between two files, and leave nothing half-written behind
     handlers = {number: signal.signal(number, lambda *_: copier.stopping.set()) for number in _STOP_SIGNALS}
     try:
         copier.run(
             exit_when_full=args.exit_when_full,
-            should_stop=lambda: args.parent is not None and os.getppid() != args.parent,
+            should_stop=(lambda: os.getppid() != args.parent) if args.parent is not None else None,
         )
     finally:
         copier.close()

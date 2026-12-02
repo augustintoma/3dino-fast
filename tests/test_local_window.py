@@ -85,7 +85,7 @@ def use(copier, samples):
     stays = read_window(copier.layout)["chunks"]
     uses = {f"{chunk}:{stays[str(chunk)]}": count for chunk, count in samples.items()}
     path = os.path.join(copier.layout.root, "usage", "training.json")
-    local_window._write_json(path, {"sources": copier.index.fingerprint, "uses": uses})
+    local_window._write_json(path, {"sources": copier.index.fingerprint, "uses": uses, "crop_sets": uses})
 
 
 def content(path):
@@ -175,6 +175,34 @@ def test_files_of_a_chunk_that_left_stay_for_the_samples_still_being_loaded(tmp_
     assert list(read_window(copier.layout)["chunks"]) == [str(newest)]
     assert all(os.path.exists(copier.layout.local_path(sources[i])) for i in range(24) if i % N_CHUNKS == oldest)
     assert copier.waiting_for == "room" and copier.used() == 2 * chunk_bytes
+
+
+def test_disk_pressure_retires_a_used_chunk_even_below_the_configured_budget(
+    tmp_path, even_chunks, copier_of, monkeypatch
+):
+    sources = make_cache(tmp_path / "cache")
+    chunk_bytes = 6 * os.path.getsize(sources[0])
+    copier = copier_of(sources, budget_bytes=4 * chunk_bytes, threads=1)
+    assert copier.step() and copier.step()
+    oldest, other = copier.chunks()
+    # Another process took the remaining capacity. Removing one chunk frees enough to admit its replacement.
+    usage = local_window.shutil.disk_usage(tmp_path)
+    capacity = copier.used() + int(local_window._GIB / 16)
+    monkeypatch.setattr(local_window.shutil, "disk_usage", lambda _: usage._replace(free=capacity - copier.used()))
+    use(copier, {oldest: 6})
+    copier.step()
+    assert copier.chunks() == [other] and copier.waiting_for == "disk"
+    assert copier.step() and len(copier.chunks()) == 2 and oldest not in copier.chunks()
+
+
+def test_prefill_never_retires_chunks(tmp_path, even_chunks, copier_of):
+    sources = make_cache(tmp_path / "cache")
+    chunk_bytes = 6 * os.path.getsize(sources[0])
+    with pytest.raises(ValueError, match="reuse"):
+        copier_of(sources, reuse=-1)
+    copier = copier_of(sources, budget_bytes=2 * chunk_bytes, reuse=0)
+    copier.run(exit_when_full=True, pause=0)
+    assert len(copier.chunks()) == 2 and not copier._retired
 
 
 def test_samplers_are_told_that_a_chunk_left_before_the_next_copies_start(
@@ -300,6 +328,8 @@ def test_one_copier_fills_a_window_directory(tmp_path, even_chunks, copier_of):
     first = copier_of(sources)
     with pytest.raises(WindowInUse, match="another copier"):
         WindowCopier(first.layout, sources)
+    with pytest.raises(ValueError, match="different datalist"):
+        WindowCopier(first.layout, sources[1:])
     first.close()
     copier_of(sources)  # the directory is free again when the copier is gone
 
@@ -318,6 +348,59 @@ def test_a_cache_file_that_cannot_be_copied_does_not_stop_the_copier(tmp_path, e
     assert not os.path.exists(copier.layout.local_path(sources[6]))
     assert all(os.path.exists(copier.layout.local_path(source)) for source in sources[:6] + sources[7:])
     assert any("cannot copy" in record.message and sources[6] in record.message for record in caplog.records)
+
+
+def test_empty_cache_is_not_published_and_a_populated_cache_can_be_retried(tmp_path, even_chunks, copier_of):
+    source = tmp_path / "volume_000.npy"
+    copier = copier_of([str(source)], n_chunks=1)
+    with pytest.raises(RuntimeError, match="populate the source cache"):
+        copier.step()
+    assert read_window(copier.layout)["chunks"] == {}
+    np.save(source, np.ones(2))
+    assert copier.step() and copier.chunks() == [0]
+
+
+def test_heartbeat_recreates_a_deleted_manifest(tmp_path, even_chunks, copier_of):
+    copier = copier_of(make_cache(tmp_path / "cache"))
+    copier.run(exit_when_full=True)
+    manifest = read_window(copier.layout)
+    os.unlink(os.path.join(copier.layout.root, "window.json"))
+    copier._next_heartbeat = 0
+    copier.step()
+    assert read_window(copier.layout) == manifest
+
+
+def test_parent_death_interrupts_a_copy_in_progress(tmp_path, even_chunks, copier_of, monkeypatch):
+    copier = copier_of(make_cache(tmp_path / "cache"))
+    copying = threading.Event()
+    opened = []
+
+    def blocked(source, target, stopping):
+        opened.append(source)
+        copying.set()
+        assert stopping.wait(5), "the copier did not notice its parent had exited"
+        raise InterruptedError
+
+    monkeypatch.setattr(local_window, "_copy_file", blocked)
+    copier.run(should_stop=copying.is_set)
+    assert not copier.chunks() and 1 <= len(opened) <= copier.threads
+
+
+def test_counts_all_worker_failures_on_a_partial_copy(tmp_path, even_chunks, copier_of, monkeypatch):
+    sources = make_cache(tmp_path / "cache")
+    copier = copier_of(sources)
+    copy = local_window._copy_file
+
+    def fail_even(source, target, stopping):
+        if sources.index(source) % 2 == 0:
+            raise OSError("bad file")
+        return copy(source, target, stopping)
+
+    monkeypatch.setattr(local_window, "_copy_file", fail_even)
+    monkeypatch.setattr(copier.stopping, "wait", lambda _: False)
+    copier.step()
+    assert copier._counts["failed"] == 6 * sum(chunk % 2 == 0 for chunk in copier._orders[0][:3])
+    assert all(chunk % 2 for chunk in copier.chunks())
 
 
 def test_a_chunk_larger_than_half_the_budget_is_an_error(tmp_path, even_chunks, copier_of):
@@ -402,6 +485,44 @@ def test_processes_of_a_machine_share_the_volumes_of_the_window(tmp_path, even_c
     assert take(sampler_of(layout, only, start=1, step=2), 3) == [0, 0, 0]
 
 
+def test_global_rank_changes_the_order_within_the_same_local_shard(tmp_path, even_chunks, monkeypatch):
+    layout, index = window_of(tmp_path)
+    publish(layout, index, {chunk: chunk + 1 for chunk in range(N_CHUNKS)})
+
+    def draw(global_rank):
+        monkeypatch.setattr(local_window.distributed, "get_global_rank", lambda: global_rank)
+        return take(sampler_of(layout, index, start=0, step=2), 12)
+
+    node0, node1 = draw(0), draw(2)
+    assert sorted(node0) == sorted(node1) and node0 != node1
+    assert draw(2) == node1
+
+
+def test_crop_sets_do_not_advance_chunk_eviction(tmp_path, even_chunks, copier_of):
+    sources = make_cache(tmp_path / "cache")
+    chunk_bytes = 6 * os.path.getsize(sources[0])
+    copier = copier_of(sources, budget_bytes=2 * chunk_bytes)
+    copier.run(exit_when_full=True)
+    sampler = sampler_of(copier.layout, copier.index, samples_per_draw=4)
+    sampler.report_every = 0
+    iterator = iter(sampler)
+    for _ in range(4):
+        next(iterator)
+    assert sum(copier._uses().values()) == pytest.approx(3 / 6)
+    before = copier.chunks()
+    stays = read_window(copier.layout)["chunks"]
+    legacy = {f"{chunk}:{stays[str(chunk)]}": 100 for chunk in before}
+    local_window._write_json(
+        os.path.join(copier.layout.root, "usage", "old-rank.json"), {"sources": copier.index.fingerprint, "uses": legacy}
+    )
+    assert not copier.step() and copier.chunks() == before
+    for _ in range(9):
+        next(iterator)
+    assert list(copier._uses().values()) == [1, 1]
+    copier.step()
+    assert len(copier.chunks()) == 1
+
+
 def test_sampler_follows_the_window(tmp_path, even_chunks):
     layout, index = window_of(tmp_path)
     chunk = {c: [i for i in range(24) if i % N_CHUNKS == c] for c in range(N_CHUNKS)}
@@ -435,7 +556,8 @@ def test_sampler_reports_the_samples_it_drew_from_every_chunk(tmp_path, even_chu
     in_chunk_0 = sum(volume % N_CHUNKS == 0 for volume in counted)
     assert reported() == {
         "sources": index.fingerprint,
-        "uses": {"0:5": 2 * in_chunk_0, "1:6": 2 * (len(counted) - in_chunk_0)},
+        "uses": {"0:5": in_chunk_0, "1:6": len(counted) - in_chunk_0},
+        "crop_sets": {"0:5": 2 * in_chunk_0, "1:6": 2 * (len(counted) - in_chunk_0)},
     }
 
     # a chunk that left and came back starts again: the samples count for one stay in the window
@@ -444,8 +566,8 @@ def test_sampler_reports_the_samples_it_drew_from_every_chunk(tmp_path, even_chu
     publish(layout, index, {0: 7, 1: 6})
     again = [next(iterator) for _ in range(8)]
     uses = reported()["uses"]
-    assert "0:5" not in uses and uses.get("0:7", 0) == 2 * sum(volume % N_CHUNKS == 0 for volume in again[:-1])
-    assert uses["1:6"] > 2 * (len(counted) - in_chunk_0)
+    assert "0:5" not in uses and uses.get("0:7", 0) == sum(volume % N_CHUNKS == 0 for volume in again[:-1])
+    assert uses["1:6"] > len(counted) - in_chunk_0
 
 
 def test_sampler_waits_until_the_copier_made_volumes_of_its_list_available(tmp_path, even_chunks):
@@ -610,6 +732,22 @@ def test_the_script_fills_the_window_and_ends(tmp_path, capsys):
     arguments[-1] = "train.local_window.dir=null"
     assert local_window.main(local_window.get_args_parser().parse_args(arguments)) == 2
     assert "set train.local_window.dir" in capsys.readouterr().err
+
+
+def test_training_reports_a_conflicting_standalone_copier(tmp_path, copier_of, capfd):
+    items = _write_manifest(tmp_path)
+    cfg = _window_config(tmp_path)
+    copier_of([item["cached_image"] for item in items[1:]])
+    sampler = pretrain.make_local_window_sampler(cfg, pretrain.make_pretrain_dataset(cfg))
+    try:
+        assert sampler._copier.wait(timeout=40) != 0
+        with pytest.raises(RuntimeError, match="local window copier failed"):
+            next(iter(sampler))
+        logs = capfd.readouterr()
+        assert "different datalist" in logs.out + logs.err
+    finally:
+        sampler._copier.terminate()
+        sampler._copier.wait(timeout=10)
 
 
 def test_pretraining_loader_starts_the_copier_and_draws_from_the_window(tmp_path, monkeypatch):

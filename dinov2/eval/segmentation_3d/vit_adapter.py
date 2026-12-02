@@ -6,6 +6,7 @@
 
 import math
 from functools import partial
+from itertools import islice
 
 import torch
 import torch.nn as nn
@@ -21,16 +22,32 @@ from .adapter_modules import (
 )
 
 
-def upsample_trilinear(x, scale_factor):
+def upsample_trilinear(x, scale_factor=None, *, size=None):
     # Trilinear upsampling has no BF16 kernel on CUDA in PyTorch 2.0: BF16 goes through FP32.
     # FP16 keeps its own kernel: an FP32 copy of the largest feature map would double its memory.
-    if x.dtype == torch.bfloat16:
-        return F.interpolate(x.float(), scale_factor=scale_factor, mode='trilinear', align_corners=False).to(x.dtype)
-    return F.interpolate(x, scale_factor=scale_factor, mode='trilinear', align_corners=False)
+    values = x.float() if x.dtype == torch.bfloat16 else x
+    return F.interpolate(values, size=size, scale_factor=scale_factor, mode='trilinear', align_corners=False).to(x.dtype)
+
+
+def stage_end_indices(depth):
+    if depth < 4:
+        raise ValueError("Segmentation needs at least four transformer blocks")
+    return tuple(stage * depth // 4 - 1 for stage in range(1, 5))
+
+
+def _backbone_blocks(vit):
+    if vit.chunked_blocks:
+        # Chunks are padded on the left with identities to preserve checkpoint keys.
+        start = 0
+        for chunk in vit.blocks:
+            yield from islice(chunk, start, None)
+            start = len(chunk)
+    else:
+        yield from vit.blocks
 
 
 class ViTAdapter(nn.Module):
-    def __init__(self, vit_model, input_channels, pretrain_size=112, conv_inplane=32, n_points=4,
+    def __init__(self, vit_model, input_channels, pretrain_size=None, conv_inplane=32, n_points=4,
                  deform_num_heads=8, init_values=1e-6, with_cffn=True,
                  cffn_ratio=0.25, deform_ratio=0.25, add_vit_feature=True,
                  use_extra_extractor=True, with_cp=True, use_cls=True, drop_path_rate=0.2):
@@ -43,11 +60,12 @@ class ViTAdapter(nn.Module):
 
         self.norm_layer = partial(nn.LayerNorm, eps=1e-6)
 
-        n_indexes = 4
-        self.indexes = [[0, 5], [6, 11], [12, 17], [18, 23]]
-
-        self.num_block = len(self.vit_model.blocks)
-        self.pretrain_size = (pretrain_size, pretrain_size, pretrain_size)
+        self.stage_ends = stage_end_indices(vit_model.n_blocks)
+        patch_embed = vit_model.patch_embed
+        self.patch_size = patch_embed.patch_size
+        self.pos_grid = patch_embed.patches_resolution
+        if pretrain_size is not None:
+            self.pos_grid = tuple(pretrain_size // p for p in self.patch_size)
         self.add_vit_feature = add_vit_feature
         embed_dim = self.vit_model.embed_dim
 
@@ -60,10 +78,9 @@ class ViTAdapter(nn.Module):
                      init_values=init_values, drop_path=self.drop_path_rate,
                      norm_layer=self.norm_layer, with_cffn=with_cffn,
                      cffn_ratio=cffn_ratio, deform_ratio=deform_ratio,
-                     extra_extractor=((True if i == n_indexes - 1
-                                       else False) and use_extra_extractor),
+                     extra_extractor=(i == len(self.stage_ends) - 1 and use_extra_extractor),
                      with_cp=with_cp)
-            for i in range(n_indexes)
+            for i in range(len(self.stage_ends))
         ])
         self.up = nn.ConvTranspose3d(embed_dim, embed_dim, 2, 2)
         self.channel_merge1 = nn.Conv3d(embed_dim * self.input_channels, embed_dim, kernel_size=1)
@@ -97,13 +114,7 @@ class ViTAdapter(nn.Module):
                 m.bias.data.zero_()
 
     def _get_pos_embed(self, pos_embed, H, W, D):
-        pos_embed = pos_embed.reshape(
-            1,
-            self.pretrain_size[0] // 16,
-            self.pretrain_size[1] // 16,
-            self.pretrain_size[2] // 16,
-            -1
-        ).permute(0, 4, 1, 2, 3)
+        pos_embed = pos_embed.reshape(1, *self.pos_grid, pos_embed.shape[-1]).permute(0, 4, 1, 2, 3)
         pos_embed = F.interpolate(pos_embed, size=(H, W, D), mode='trilinear', align_corners=False).reshape(
             1, -1, H * W * D).permute(0, 2, 1)
         return pos_embed
@@ -119,7 +130,8 @@ class ViTAdapter(nn.Module):
         return c2, c3, c4
 
     def forward(self, x):
-        deform_inputs1, deform_inputs2 = deform_inputs(x)
+        patch_grid = tuple(n // p for n, p in zip(x.shape[2:], self.patch_size))
+        deform_inputs1, deform_inputs2 = deform_inputs(x, patch_grid)
 
         # SPM forward
         c1, c2, c3, c4 = self.spm(x)
@@ -132,7 +144,7 @@ class ViTAdapter(nn.Module):
         # Patch Embedding forward
         x = self.vit_model.patch_embed(x)
         _, n, dim = x.shape
-        pos_embed = self._get_pos_embed(self.vit_model.pos_embed[:, 1:], H, W, D)
+        pos_embed = self._get_pos_embed(self.vit_model.pos_embed[:, 1:], *patch_grid)
 
         # use cls token
         if self.use_cls:
@@ -147,23 +159,16 @@ class ViTAdapter(nn.Module):
         if self.use_cls:
             cls, x = (x[:, :1], x[:, 1:])
         outs = list()
-        for i, layer in enumerate(self.interactions):
-            if self.vit_model.chunked_blocks:
-                if self.use_cls:
-                    x, c, cls = layer(x, c, cls, self.vit_model.blocks[i], deform_inputs1, deform_inputs2,
-                                      H, W, D, self.input_channels)
-                else:
-                    x, c = layer(x, c, self.vit_model.blocks[i], deform_inputs1, deform_inputs2,
-                                 H, W, D, self.input_channels)
+        blocks = _backbone_blocks(self.vit_model)
+        start = 0
+        for end, layer in zip(self.stage_ends, self.interactions):
+            stage_blocks = tuple(islice(blocks, end + 1 - start))
+            start = end + 1
+            if self.use_cls:
+                x, c, cls = layer(x, c, cls, stage_blocks, deform_inputs1, deform_inputs2, H, W, D, self.input_channels)
             else:
-                st, ed = self.indexes[i]
-                if self.use_cls:
-                    x, c, cls = layer(x, c, cls, self.vit_model.blocks[st: ed + 1], deform_inputs1, deform_inputs2,
-                                      H, W, D, self.input_channels)
-                else:
-                    x, c = layer(x, c, self.vit_model.blocks[st: ed + 1], deform_inputs1, deform_inputs2,
-                                 H, W, D, self.input_channels)
-            outs.append(x.transpose(1, 2).view(bs * self.input_channels, dim, H, W, D).contiguous())
+                x, c = layer(x, c, stage_blocks, deform_inputs1, deform_inputs2, H, W, D, self.input_channels)
+            outs.append(x.transpose(1, 2).view(bs * self.input_channels, dim, *patch_grid).contiguous())
 
         # Split & Reshape
         c2 = c[:, 0:c2.size(1), :]
@@ -177,14 +182,16 @@ class ViTAdapter(nn.Module):
 
         if self.add_vit_feature:
             x1, x2, x3, x4 = outs
-            x1 = self.channel_merge1(x1.view(bs, self.input_channels * dim, H, W, D))
-            x2 = self.channel_merge2(x2.view(bs, self.input_channels * dim, H, W, D))
-            x3 = self.channel_merge3(x3.view(bs, self.input_channels * dim, H, W, D))
-            x4 = self.channel_merge4(x4.view(bs, self.input_channels * dim, H, W, D))
+            x1 = self.channel_merge1(x1.view(bs, self.input_channels * dim, *patch_grid))
+            x2 = self.channel_merge2(x2.view(bs, self.input_channels * dim, *patch_grid))
+            x3 = self.channel_merge3(x3.view(bs, self.input_channels * dim, *patch_grid))
+            x4 = self.channel_merge4(x4.view(bs, self.input_channels * dim, *patch_grid))
 
-            x1 = upsample_trilinear(x1, scale_factor=8)
-            x2 = upsample_trilinear(x2, scale_factor=4)
-            x3 = upsample_trilinear(x3, scale_factor=2)
+            x1 = upsample_trilinear(x1, size=c1.shape[2:])
+            x2 = upsample_trilinear(x2, size=c2.shape[2:])
+            x3 = upsample_trilinear(x3, size=c3.shape[2:])
+            if patch_grid != c4.shape[2:]:
+                x4 = upsample_trilinear(x4, size=c4.shape[2:])
             c1, c2, c3, c4 = c1 + x1, c2 + x2, c3 + x3, c4 + x4
 
         # Final Norm

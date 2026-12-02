@@ -20,7 +20,8 @@ import numpy as np
 import pytest
 import torch
 from monai.data import CacheNTransDataset, MetaTensor
-from monai.transforms import Compose, Lambdad, LoadImaged, ScaleIntensityRangePercentilesd
+from monai.data.utils import pickle_hashing
+from monai.transforms import Compose, Lambdad, LoadImaged, Orientationd, ScaleIntensityRangePercentilesd, Spacingd
 
 from dinov2.configs import dinov2_default_config_3d
 from dinov2.data.augmentations import CropForegroundSwapSliceDims, DataAugmentationDINO3d
@@ -405,6 +406,39 @@ class _ReportsCuda(torch.Tensor):
         return torch.device("cuda")
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=needs_cuda)])
+def test_segmentation_cache_uses_image_voxel_centers_and_label_affine(tmp_path, device):
+    # The ten leftward voxels have 3 mm spacing: their centers span 27 mm.
+    affine = np.array([[0, -3, 0, 31], [1.5, 0, 0, -2], [0, 0, 2, 10], [0, 0, 0, 1]])
+    mask = np.zeros((6, 10, 8), np.uint8)
+    mask[3:5, 2:7, 1:4] = 1
+    image = mask.astype(np.float32) * 100
+    img_path, lbl_path = tmp_path / "image.nii", tmp_path / "label.nii"
+    nib.save(nib.Nifti1Image(image, affine), img_path)
+    # Encode the same physical mask with a different origin.
+    shifted_affine = affine.copy()
+    shifted_affine[:3, 3] += 2 * affine[:3, 0]
+    nib.save(nib.Nifti1Image(np.roll(mask, -2, axis=0), shifted_affine), lbl_path)
+    item = {"image": str(img_path), "label": str(lbl_path)}
+    datalist = tmp_path / "split.json"
+    datalist.write_text(json.dumps({"training": [item]}))
+    cache = tmp_path / "cache"
+    assert precache_main([
+        "--task", "segmentation", "--mode", "fast-npy", "--dataset-name", "BTCV", "--device", device,
+        "--num-readers", "1", "--datalist", str(datalist), "--cache-dir", str(cache), "--image-size", "1",
+    ]) == 0
+    entry, = json.loads((cache / "precached_datalist.json").read_text())["training"]
+
+    keys = ("image", "label")
+    expected = {k: MetaTensor(torch.as_tensor(a[None]), affine=affine) for k, a in zip(keys, (image, mask))}
+    expected = Orientationd(keys, axcodes="RAS")(expected)
+    expected = Spacingd(keys, pixdim=(1.5, 1.5, 2), mode=("bilinear", "nearest"))(expected)
+    result = np.load(entry["cached_image"])
+    assert result.shape == (1, 19, 6, 8)
+    np.testing.assert_allclose(result, ((expected["image"] + 175) / 425 * 2 - 1).numpy(), atol=1e-6)
+    np.testing.assert_array_equal(np.load(entry["cached_label"]), expected["label"].numpy())
+
+
 def test_crop_foreground_of_gpu_tensors_on_the_pinned_pytorch():
     volume = torch.full((2, 12, 14, 10), -1.0)
     volume[0, 3:9, 2:11, 4:7] = 0.5
@@ -448,7 +482,6 @@ def test_default_mode_writes_what_stock_monai_caches(tmp_path: Path, options: li
         assert torch.equal(entry.as_tensor(), expected[name].as_tensor())
         assert _same_metadata(entry.meta, expected[name].meta)
         assert _same_metadata(entry.applied_operations, expected[name].applied_operations)
-        assert (cache_dir / name).read_bytes() == (tmp_path / "stock" / name).read_bytes()
 
     # the dataset of training returns the entries as they are stored
     dataset = make_dataset_3d(
@@ -459,7 +492,7 @@ def test_default_mode_writes_what_stock_monai_caches(tmp_path: Path, options: li
         cache_n_trans=5,
     )
     for index, item in enumerate(items):
-        entry = written[f"{precache_3d.monai_cache_key(item)}.pt"]
+        entry = written[f"{pickle_hashing(item).decode()}.pt"]
         volume = dataset[index]
         assert type(volume) is MetaTensor and torch.equal(volume.as_tensor(), entry.as_tensor())
         assert _same_metadata(volume.meta, entry.meta)
@@ -478,13 +511,39 @@ def test_repeated_datalist_entries_share_one_cache_file(tmp_path: Path):
     datalist_path = tmp_path / "pretrain.json"
     datalist_path.write_text(json.dumps(items))
     cache_dir = tmp_path / "cache"
-    # both entries are computed, by two workers that publish the same file name
     assert precache_main(["--datalist", str(datalist_path), "--cache-dir", str(cache_dir), "--num-readers", "2"]) == 0
 
-    (name,) = _stock_cache_entries(items[:1], tmp_path / "stock", seed=0)
+    expected = _stock_cache_entries(items[:1], tmp_path / "stock", seed=0)
+    (name,) = expected
     assert sorted(p.name for p in cache_dir.iterdir()) == sorted([name, "precached_datalist.json"])
-    assert (cache_dir / name).read_bytes() == (tmp_path / "stock" / name).read_bytes()
+    assert torch.equal(torch.load(cache_dir / name), expected[name])
     assert json.loads((cache_dir / "precached_datalist.json").read_text()) == items
+
+
+def test_monai_cli_rebuilds_files_only_when_requested(tmp_path):
+    from omegaconf import OmegaConf
+    from dinov2.data.precache3d import build_cache
+
+    items, path = _write_datalist(tmp_path)
+    cache = tmp_path / "cache"
+    argv = ["--datalist", str(path), "--cache-dir", str(cache), "--num-readers", "1"]
+    assert precache_main(argv) == 0
+    target = cache / f"{pickle_hashing(items[0]).decode()}.pt"
+    shared_cache = tmp_path / "training-cache"
+    cfg = OmegaConf.create({"train": {
+        "cache_dir": str(shared_cache), "dataset_path": str(path), "data_min_axis_size": 0,
+    }})
+    assert build_cache(cfg, num_workers=0, seed=0) == (len(items), 0, [])
+    for cache_file in shared_cache.glob("*.pt"):
+        assert (cache / cache_file.name).read_bytes() == cache_file.read_bytes()
+
+    expected = torch.load(target)
+    target.write_bytes(b"PK")
+    with pytest.raises(RuntimeError, match="not a complete, readable cache file"):
+        precache_main(argv)
+    assert target.read_bytes() == b"PK"
+    assert precache_main(argv + ["--no-skip-existing"]) == 0
+    assert torch.equal(torch.load(target), expected)
 
 
 def test_monai_cache_files_need_only_monai_to_load(tmp_path: Path):

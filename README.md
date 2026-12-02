@@ -28,6 +28,8 @@ This codebase contains PyTorch code and our 3DINO-ViT pretrained model for the 3
 pip install -r requirements.txt
 ```
 
+For faster gzip reads, install `isal` with `pip install isal`. To read DICOM series, install `itk` or `pydicom`. NIfTI inputs require neither DICOM reader.
+
 ## 3DINO-ViT Model
 
 The 3DINO-ViT pretrained weights are now available for download on [HuggingFace](https://huggingface.co/AICONSlab/3DINO-ViT)! 
@@ -76,10 +78,10 @@ PYTHONPATH=. python -m torch.distributed.launch --nproc_per_node 4 --master_port
 
 The `cache-dir` argument is used for MONAI [CacheNTransDataset](https://docs.monai.io/en/stable/data.html#cachentransdataset) caching.
 This dataset saves images after a few preprocessing transforms to disk (potentially in a faster temporary storage system if training on a SLURM cluster).
-We found this to greatly speed up loading. Remove this argument if you do not want to use caching.
+Omitting `--cache-dir` uses the cache setting from the YAML file. Pass `--cache-dir None` to disable caching for a run.
 Pretraining for 125000 iterations with a ViT-Large took approximately 10 days on 4 A100-80GB GPUs.
 
-The training code saves the weights of the teacher in the `eval` folder every 12500 iterations.
+Training checkpoints follow `train.saveckp_freq` in epochs. Both shipped configurations save every 3,750 iterations. Standard pretraining also saves the teacher weights in the `eval` folder every 12,500 iterations.
 
 ### Pre-building the cache
 
@@ -114,10 +116,12 @@ MONAI reads it with `itk` if that package is installed, and the same single-pass
 Without `itk` MONAI uses `pydicom`, which works but takes several times longer to read a series.
 `shape` and `spacing` of such an entry follow the loaded volume: columns, rows, slices.
 
-`tools/precache_3d.py` is a second way to prepare data ahead of training.
-By default (`--mode monai`) it writes the same cache files for pretraining, computed with the original chain of MONAI transforms; `dinov2/data/precache3d.py` above builds those files faster.
-With `--mode fast-npy` it stores the volumes as `.npy` files with a manifest, `precached_datalist.json`, that is given to training as `train.dataset_path`.
-That mode also covers the segmentation and classification datasets (`--task`) and can run its transforms on a GPU (`--device`); its values are close to those of the MONAI transforms but not bit-identical, and with `--dtype float16` the files are half as large.
+`tools/precache_3d.py --mode monai` accepts a datalist directly and calls the same CPU builder.
+Use `--num-readers` to set its worker count. It preserves existing cache files unless you pass `--no-skip-existing`.
+
+Use `--mode fast-npy` for sharded NumPy arrays. Pass the resulting `precached_datalist.json` to training as `train.dataset_path`.
+This mode also supports segmentation and classification (`--task`), GPU transforms (`--device`), and half-size image files (`--dtype float16`).
+For segmentation, rebuild manifests made before the affine resampling fix. Rerunning the builder writes new arrays on the image's voxel grid and updates the manifest.
 
 ### Measuring how fast the storage delivers the cache
 
@@ -190,7 +194,8 @@ With 3 workers on a 4-core machine, 512x512x300 volumes that are in memory and w
 With the CPU augmentations, which take longer than reading the volume, it is 7.2, 9.5 and 10.7.
 
 What this changes for training: a volume is used four times within a few iterations, with other random crops each time, and the sampler goes through the dataset a quarter as fast.
-With a local window, every crop set counts as a use of the volume.
+With a local window, drawing a volume counts once toward `train.local_window.reuse`, however many crop sets the worker makes from it.
+When upgrading a running job, restart the training ranks before replacing a standalone copier. Earlier samplers reported only crop sets, so the new copier waits for the updated ranks to report volume draws before retiring their chunks.
 A worker returns four batches at a time, and up to eight wait in the training process: use fewer workers, and expect each to hold more memory.
 The default is 1, which is the pipeline as it was.
 
@@ -210,7 +215,7 @@ High-res adaption for 12500 iterations with a ViT-Large took approximately 1 day
 
 This stage reads the same cache files as standard pretraining.
 With `train.local_window.dir` set to the directory standard pretraining used, the copier keeps the chunks that are there (the stage leaves out more small volumes; their copies go when their chunk does), so the stage starts with a full window.
-The stage is short: it draws 12500 x 64 samples per GPU, which is about as many samples as a large dataset has volumes. Reading each of them once from slow storage can take longer than the stage itself. With the window the stage sees fewer volumes, each several times: the number of samples divided by the uses per volume that the copier logs.
+The stage draws 12500 x 64 samples per GPU. To estimate how many volumes that represents, divide the sample count by the crop sets per volume and by the mean volume draws per stay in the copier log.
 
 ## Finetuning
 

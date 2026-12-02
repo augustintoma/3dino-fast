@@ -2,7 +2,7 @@
 """Offline parallel CPU/GPU 3D dataset pre-caching pipeline for 3DINO.
 
 ``--mode monai`` (the default, pretraining only) fills the cache directory of training ahead of time.
-MONAI runs the cached transforms of training in parallel CPU workers, so every ``<hash>.pt`` is the
+It uses the same CPU builder as ``dinov2/data/precache3d.py``. Each ``<hash>.pt`` is the
 float32 ``MetaTensor`` (voxels, affine, header fields, applied operations) that ``CacheNTransDataset``
 would write on first use. Train with the same datalist and ``--cache-dir``.
 
@@ -58,12 +58,11 @@ import math
 import multiprocessing
 import os
 from pathlib import Path
-import pickle
 import random
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import nibabel as nib
 from nibabel.orientations import axcodes2ornt, io_orientation, ornt_transform
@@ -75,10 +74,6 @@ try:
     from isal import igzip as _fast_gzip  # type: ignore
 except ImportError:
     _fast_gzip = None
-
-_MONAI_HASH_UNINITIALIZED = object()
-_monai_pickle_hashing: Any = _MONAI_HASH_UNINITIALIZED
-_monai_hash_lock = threading.Lock()
 
 logger = logging.getLogger("precache_3d")
 
@@ -544,25 +539,6 @@ def gpu_orient_ras(tensor: torch.Tensor, affine: np.ndarray) -> Tuple[torch.Tens
     return tensor.contiguous(), new_zooms
 
 
-def gpu_resample_spacing(
-    tensor: torch.Tensor,
-    current_zooms: Tuple[float, float, float],
-    target_pixdim: Tuple[float, float, float],
-    mode: str = "trilinear",
-) -> torch.Tensor:
-    """Resample ``(C, H, W, D)`` tensor to ``target_pixdim`` on GPU/CPU."""
-    in_shape = tensor.shape[1:]
-    out_shape = tuple(
-        max(1, int(round(in_shape[i] * current_zooms[i] / target_pixdim[i]))) for i in range(3)
-    )
-    if out_shape == in_shape:
-        return tensor
-    kwargs: Dict[str, Any] = {"size": out_shape, "mode": mode}
-    if mode == "trilinear":
-        kwargs["align_corners"] = True
-    return F.interpolate(tensor.unsqueeze(0), **kwargs).squeeze(0).contiguous()
-
-
 def gpu_spatial_pad(tensor: torch.Tensor, target_size: Tuple[int, int, int], value: float) -> torch.Tensor:
     """Symmetrically pad ``(C, H, W, D)`` tensor to at least ``target_size`` (matching MONAI ``SpatialPad``)."""
     pads: List[int] = []
@@ -643,13 +619,16 @@ def process_segmentation_on_device(
     compute_fg_bg: bool = True,
 ) -> Dict[str, Any]:
     """Execute deterministic segmentation preprocessing transforms on GPU."""
-    # Stack multi-modality inputs (e.g. BraTS has 4 images)
-    img_tensors = [_to_gpu_float32(a, s, i, device) for a, s, i, _, _ in loaded["images"]]
-    img = torch.cat(img_tensors, dim=0) if len(img_tensors) > 1 else img_tensors[0]
-    img_affine = loaded["images"][0][3]
+    from monai.data import MetaTensor
+    from monai.transforms import Orientation, ResampleToMatch, Spacing
 
-    lbl_arr, lbl_slope, lbl_inter, lbl_affine, _ = loaded["label"]
-    lbl = _to_gpu_float32(lbl_arr, lbl_slope, lbl_inter, device)
+    orient = Orientation(axcodes="RAS")
+
+    def oriented(volume):
+        arr, slope, inter, affine, _ = volume
+        return orient(MetaTensor(_to_gpu_float32(arr, slope, inter, device), affine=affine))
+
+    lbl = oriented(loaded["label"])
 
     if dataset_name == "BraTS":
         tc = torch.logical_or(lbl == 1, lbl == 3)
@@ -658,9 +637,6 @@ def process_segmentation_on_device(
         lbl = torch.cat([tc, wt, et], dim=0).to(torch.float32)
     elif dataset_name == "LA-SEG":
         lbl = (lbl == 255).to(torch.float32)
-
-    img, img_zooms = gpu_orient_ras(img, img_affine)
-    lbl, lbl_zooms = gpu_orient_ras(lbl, lbl_affine)
 
     if dataset_name == "BTCV":
         pixdim = (1.5 / resize_scale, 1.5 / resize_scale, 2.0 / resize_scale)
@@ -671,8 +647,15 @@ def process_segmentation_on_device(
     else:
         raise ValueError(f"Unsupported segmentation dataset: {dataset_name}")
 
-    img = gpu_resample_spacing(img, img_zooms, pixdim, mode="trilinear")
-    lbl = gpu_resample_spacing(lbl, lbl_zooms, pixdim, mode="nearest")
+    # The first modality defines the output voxel centers. Sample each input from its
+    # own affine so differences in origins, spacing or axis order cannot shift the label.
+    reference = Spacing(pixdim, mode="bilinear")(oriented(loaded["images"][0]))
+    resample_image = ResampleToMatch(mode="bilinear", padding_mode="border")
+    channels = [reference.as_tensor()]
+    for volume in loaded["images"][1:]:
+        channels.append(resample_image(oriented(volume), reference).as_tensor())
+    img = torch.cat(channels, dim=0) if len(channels) > 1 else channels[0]
+    lbl = ResampleToMatch(mode="nearest", padding_mode="border")(lbl, reference).as_tensor()
 
     if dataset_name == "BTCV":
         img = gpu_scale_intensity_range(img, a_min=-175.0, a_max=250.0, b_min=min_int, b_max=1.0, clip=True)
@@ -743,7 +726,7 @@ def process_classification_on_device(
 
 
 # ---------------------------------------------------------------------------
-# Stage 3: Sharded Atomic Writers (fast-npy & drop-in MONAI .pt modes)
+# Stage 3: Sharded .npy Writers
 # ---------------------------------------------------------------------------
 
 def sharded_path(cache_dir: Path, cache_key: str, suffix: str) -> Path:
@@ -758,82 +741,6 @@ def save_npy_atomic(path: Path, array: np.ndarray) -> str:
     np.save(tmp_path, np.ascontiguousarray(array), allow_pickle=False)
     os.replace(tmp_path, path)
     return str(path)
-
-
-def monai_cache_key(item: Dict[str, Any]) -> str:
-    """Return the filename stem MONAI PersistentDataset/CacheNTransDataset uses for ``item``.
-
-    Lazily delegates to ``monai.data.utils.pickle_hashing`` when MONAI is installed so the
-    generated ``.pt`` files match both MONAI 1.3 (MD5) and MONAI 1.4+ (SHA-256).
-    """
-    global _monai_pickle_hashing
-    if _monai_pickle_hashing is _MONAI_HASH_UNINITIALIZED:
-        with _monai_hash_lock:
-            if _monai_pickle_hashing is _MONAI_HASH_UNINITIALIZED:
-                try:
-                    from monai.data.utils import pickle_hashing as _fn
-                    _monai_pickle_hashing = _fn
-                except ImportError:
-                    _monai_pickle_hashing = None
-    if _monai_pickle_hashing is not None:
-        return _monai_pickle_hashing(item).decode("utf-8")
-    return hashlib.md5(pickle.dumps(item)).hexdigest()
-
-
-def save_monai_pt_atomic(cache_dir: Path, item: Dict[str, Any], payload: Any) -> str:
-    """Write a MONAI ``PersistentDataset``/``CacheNTransDataset``-compatible ``<hash>.pt`` file."""
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    final_path = cache_dir / f"{monai_cache_key(item)}.pt"
-    # torch.save names the archive inside the file after the file. Staged under its final name, as MONAI stages
-    # it, the file is byte for byte the one MONAI writes.
-    with tempfile.TemporaryDirectory(dir=cache_dir, prefix=".precache-") as staging:
-        tmp_path = Path(staging) / final_path.name
-        torch.save(payload, tmp_path)
-        os.replace(tmp_path, final_path)
-    return str(final_path)
-
-
-def monai_cached_transforms(rng: random.Random) -> List[Callable]:
-    """Return the transforms whose result training caches: the cached prefix of dinov2/train/train3d.py.
-
-    The only difference is that the frame kept of a 4D series is drawn from ``rng`` instead of Python's
-    global generator, so that the choice can be seeded per volume, whichever worker gets the volume.
-    """
-    from monai.transforms import Lambdad, LoadImaged, ScaleIntensityRangePercentilesd
-
-    from dinov2.data.augmentations import CropForegroundSwapSliceDims
-
-    def random_select_time(x):
-        # if time axis exists, select random time slice
-        if x.shape[0] > 1:
-            t = rng.randint(0, x.shape[0] - 1)
-            x = x[t:t + 1]
-        return x
-
-    return [
-        LoadImaged(keys=["image"], ensure_channel_first=True),
-        Lambdad(keys=["image"], func=random_select_time),
-        Lambdad(
-            keys=["image"], func=lambda x: torch.nan_to_num(x, torch.nanmean(x).item())
-        ),  # replace NaNs with mean
-        ScaleIntensityRangePercentilesd(keys=["image"], lower=0.05, upper=99.95, b_min=-1, b_max=1, clip=True),
-        CropForegroundSwapSliceDims(select_fn=lambda x: x > -1),
-    ]
-
-
-def write_monai_cache_file(cache_dir: Path, item: Dict[str, Any], frame_seed: int) -> str:
-    """Write the ``<hash>.pt`` that MONAI would write for ``item`` on first use, computed by MONAI itself.
-
-    A ``CacheNTransDataset`` without a cache directory returns what it would otherwise store: the float32
-    ``MetaTensor`` of the cached transforms with its affine, header fields and applied operations. Nothing
-    of this tool is in the file, which is published under the name MONAI looks up.
-    """
-    from monai.data import CacheNTransDataset
-    from monai.transforms import Compose
-
-    transforms = monai_cached_transforms(random.Random(frame_seed))
-    dataset = CacheNTransDataset([item], Compose(transforms), cache_n_trans=len(transforms), cache_dir=None)
-    return save_monai_pt_atomic(cache_dir, item, dataset[0])
 
 
 def make_cache_key(item: Dict[str, Any], salt: str) -> str:
@@ -887,7 +794,6 @@ def _build_task_specs(
     dataset_name: Optional[str],
     salt: str,
     cache_dir: Path,
-    mode: str,
     skip_existing: bool,
     seed: int = 0,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -898,31 +804,23 @@ def _build_task_specs(
     for idx, item in enumerate(items):
         cache_key = make_cache_key(item, salt)
         if skip_existing:
-            if mode == "fast-npy":
-                img_path = sharded_path(cache_dir, cache_key, "_img.npy")
-                lbl_path = sharded_path(cache_dir, cache_key, "_lbl.npy")
-                needs_lbl = task == "segmentation"
-                if img_path.exists() and (not needs_lbl or lbl_path.exists()):
-                    entry = dict(item)
-                    entry["_orig_index"] = idx
-                    entry["cached_image"] = str(img_path)
-                    if needs_lbl:
-                        entry["cached_label"] = str(lbl_path)
-                    fg_path = sharded_path(cache_dir, cache_key, "_fg.npy")
-                    bg_path = sharded_path(cache_dir, cache_key, "_bg.npy")
-                    if fg_path.exists():
-                        entry["cached_fg_indices"] = str(fg_path)
-                    if bg_path.exists():
-                        entry["cached_bg_indices"] = str(bg_path)
-                    cached_entries.append(entry)
-                    continue
-            else:
-                pt_path = cache_dir / f"{monai_cache_key(item)}.pt"
-                if pt_path.exists():
-                    entry = dict(item)
-                    entry["_orig_index"] = idx
-                    cached_entries.append(entry)
-                    continue
+            img_path = sharded_path(cache_dir, cache_key, "_img.npy")
+            lbl_path = sharded_path(cache_dir, cache_key, "_lbl.npy")
+            needs_lbl = task == "segmentation"
+            if img_path.exists() and (not needs_lbl or lbl_path.exists()):
+                entry = dict(item)
+                entry["_orig_index"] = idx
+                entry["cached_image"] = str(img_path)
+                if needs_lbl:
+                    entry["cached_label"] = str(lbl_path)
+                fg_path = sharded_path(cache_dir, cache_key, "_fg.npy")
+                bg_path = sharded_path(cache_dir, cache_key, "_bg.npy")
+                if fg_path.exists():
+                    entry["cached_fg_indices"] = str(fg_path)
+                if bg_path.exists():
+                    entry["cached_bg_indices"] = str(bg_path)
+                cached_entries.append(entry)
+                continue
 
         spec: Dict[str, Any] = {
             "index": idx,
@@ -985,7 +883,6 @@ def _cpu_end_to_end_worker(
     cache_dir_str: str,
     task: str,
     dataset_name: Optional[str],
-    mode: str,
     out_dtype_name: str,
     image_size: int,
     resize_scale: float,
@@ -993,10 +890,6 @@ def _cpu_end_to_end_worker(
     seed: int,
 ) -> Tuple[int, Dict[str, Any]]:
     """Run read -> preprocess -> atomic write inside a CPU worker to avoid IPC copies."""
-    if mode == "monai":
-        write_monai_cache_file(Path(cache_dir_str), spec["item"], spec["single_frame_seed"])
-        # the datalist entry as it is: with an added key it would no longer hash to its cache file
-        return spec["index"], dict(spec["item"])
     loaded = _read_sample_worker(spec)
     out_dtype = torch.float16 if out_dtype_name == "float16" else torch.float32
     processed = _process_loaded_sample(
@@ -1049,9 +942,31 @@ def precache_items(
     seed: int,
     executor: str = "threads",
 ) -> List[Dict[str, Any]]:
+    if mode == "monai":
+        from omegaconf import OmegaConf
+
+        from dinov2.data.precache3d import build_cache
+
+        # Workers reopen this filtered list, including when the caller supplied a single split.
+        with tempfile.TemporaryDirectory(dir=cache_dir, prefix=".datalist-") as tmp:
+            path = Path(tmp) / "volumes.json"
+            path.write_text(json.dumps(items))
+            cfg = OmegaConf.create({
+                "train": {"dataset_path": str(path), "cache_dir": str(cache_dir), "data_min_axis_size": -1}
+            })
+            _, _, failures = build_cache(
+                cfg, num_workers=num_readers if num_readers > 1 else 0, seed=seed,
+                start_method=_get_mp_context().get_start_method(), overwrite=not skip_existing,
+            )
+        if failures:
+            raise RuntimeError(f"{len(failures)} cache entries failed. First failure: {failures[0]}")
+        return items
+
     salt = f"{task}:{dataset_name}:{image_size}:{resize_scale}:{min_int}:{out_dtype}"
+    if task == "segmentation":
+        salt += ":affine-grid-v2"
     cached_entries, pending = _build_task_specs(
-        items, task, dataset_name, salt, cache_dir, mode, skip_existing, seed=seed
+        items, task, dataset_name, salt, cache_dir, skip_existing, seed=seed
     )
     if cached_entries:
         logger.info("Skipping %d already-cached items; %d remaining.", len(cached_entries), len(pending))
@@ -1077,7 +992,7 @@ def precache_items(
         if num_readers <= 1 or len(pending) == 1:
             for spec in pending:
                 idx, entry = _cpu_end_to_end_worker(
-                    spec, str(cache_dir), task, dataset_name, mode, out_dtype_name, image_size, resize_scale, min_int, seed
+                    spec, str(cache_dir), task, dataset_name, out_dtype_name, image_size, resize_scale, min_int, seed
                 )
                 results_by_idx[idx] = entry
                 processed_count += 1
@@ -1102,7 +1017,6 @@ def precache_items(
                                 str(cache_dir),
                                 task,
                                 dataset_name,
-                                mode,
                                 out_dtype_name,
                                 image_size,
                                 resize_scale,
@@ -1224,7 +1138,7 @@ def get_args_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=["monai", "fast-npy"],
         default="monai",
-        help="'monai' writes the <hash>.pt files of MONAI's own pretraining cache, computed by MONAI's transforms; "
+        help="'monai' uses dinov2/data/precache3d.py to build the training .pt cache; "
         "'fast-npy' writes sharded .npy + manifest with the pipeline of this tool.",
     )
     parser.add_argument(
@@ -1237,7 +1151,7 @@ def get_args_parser() -> argparse.ArgumentParser:
         "--executor",
         choices=["threads", "processes"],
         default="threads",
-        help="Parallelism backend for CPU stages ('threads' avoids IPC array copies and worker startup).",
+        help="Parallelism backend for fast-npy CPU stages ('threads' avoids IPC array copies and worker startup).",
     )
     parser.add_argument(
         "--dtype",
@@ -1332,8 +1246,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         raise ValueError(f"Unexpected JSON structure in {args.datalist}: {type(raw_datalist)}")
 
-    with open(output_datalist, "w") as f:
-        json.dump(manifest, f, indent=2)
+    with tempfile.TemporaryDirectory(dir=output_datalist.parent, prefix=".manifest-") as staging:
+        staged_manifest = Path(staging) / "manifest.json"
+        with staged_manifest.open("w") as f:
+            json.dump(manifest, f, indent=2)
+        os.replace(staged_manifest, output_datalist)
     logger.info("Wrote precached datalist manifest to %s", output_datalist)
     return 0
 

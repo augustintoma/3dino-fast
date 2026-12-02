@@ -460,6 +460,17 @@ def test_defaults_of_the_command_line():
     }
 
 
+@pytest.mark.parametrize("option,value", [
+    ("--streams", "0"), ("--streams", "-1"), ("--block-mb", "0"), ("--block-mb", "-2"),
+    ("--seconds", "0"), ("--seconds", "-1"), ("--seconds", "nan"),
+])
+def test_invalid_measurement_arguments_are_rejected_before_reading(tmp_path, capsys, option, value):
+    status, out, err = _run(capsys, tmp_path / "missing", option, value)
+    assert status == 2
+    assert not out
+    assert option in err
+
+
 def test_main_on_a_directory(tmp_path, capsys):
     _write_files(tmp_path / "cache" / "ab", [2**20] * 6)
 

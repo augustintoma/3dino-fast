@@ -238,6 +238,15 @@ def format_summary(results, total_entries=None, files_per_entry=1.0):
 
 
 def main(args):
+    if any(streams <= 0 for streams in args.streams):
+        print("--streams requires positive reader counts", file=sys.stderr)
+        return 2
+    if args.block_mb <= 0:
+        print("--block-mb must be positive", file=sys.stderr)
+        return 2
+    if not (math.isfinite(args.seconds) and args.seconds > 0):
+        print("--seconds must be finite and positive", file=sys.stderr)
+        return 2
     files, total_entries, files_per_entry = candidate_files(args.path, args.max_files, args.seed)
     if not files:
         print(f"no file to read in {args.path}", file=sys.stderr)

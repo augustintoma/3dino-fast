@@ -5,6 +5,7 @@ import contextlib
 import faulthandler
 import importlib.metadata
 import importlib.util
+import itertools
 import json
 import os
 import socket
@@ -33,6 +34,7 @@ from fvcore.common.checkpoint import Checkpointer
 from monai.data import MetaTensor, list_data_collate
 
 from dinov2.data import DictDatasetWithIndex, SamplerType, make_data_loader
+from dinov2.data.samplers import ShardedInfiniteSampler
 import dinov2.distributed as distributed
 from dinov2.eval import linear3d  # not "from ... import test_on_datasets": pytest would collect it as a test
 from dinov2.eval.metrics import MetricType, build_metric
@@ -168,7 +170,14 @@ def _run_linear_eval(feature_model, dataset, output_dir, max_iter, eval_period):
         running_checkpoint_period=max_iter,
         eval_period=eval_period,
         metric=metric,
-        resume=False,
+        checkpointer=Checkpointer(
+            classifiers,
+            str(output_dir),
+            save_to_disk=distributed.is_main_process(),
+            optimizer=optimizer,
+            scheduler=scheduler,
+        ),
+        start_iter=0,
     )
     test_results = linear3d.test_on_datasets(
         feature_model,
@@ -370,6 +379,69 @@ def _free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+@pytest.mark.parametrize("shuffle,new_shuffle", [(False, False), (True, False), (True, True)])
+def test_sharded_sampler_advance_matches_samples_consumed_on_each_rank(shuffle, new_shuffle):
+    for rank in range(3):
+        sampler = partial(
+            ShardedInfiniteSampler, sample_count=10, start=rank, step=3, seed=19,
+            shuffle=shuffle, use_new_shuffle_tensor_slice=new_shuffle,
+        )
+        reference = list(itertools.islice(sampler(), 50))
+        for consumed in (3, 9, 10, 24):
+            resumed = list(itertools.islice(sampler(advance=consumed), 11))
+            assert resumed == reference[consumed:consumed + 11]
+
+
+def test_resume_linear_replays_uninterrupted_batches_and_weights(on_cpu, monkeypatch, tmp_path):
+    backbone, _, dataset = _make_tiny_problem(n_samples=7)
+    draws = []
+
+    class TrainingSet(SyntheticDataset):
+        def __getitem__(self, index):
+            draws.append(index)
+            return super().__getitem__(index)
+
+    train = TrainingSet(dataset.images, dataset.labels)
+    monkeypatch.setattr(
+        linear3d, "make_classification_dataset_3d", lambda **kwargs: (train, dataset, dataset, NUM_CLASSES)
+    )
+    monkeypatch.setattr(linear3d, "make_classification_transform_3d", lambda *args, **kwargs: (None, None))
+    single_process_sampler = partial(torch.utils.data.DistributedSampler, num_replicas=1, rank=0)
+    monkeypatch.setattr(torch.utils.data, "DistributedSampler", single_process_sampler)
+    load = Checkpointer.resume_or_load
+    loads = []
+
+    def record_load(self, path, resume=True):
+        loads.append(path)
+        return load(self, path, resume=resume)
+
+    monkeypatch.setattr(Checkpointer, "resume_or_load", record_load)
+    run = partial(
+        linear3d.run_eval_linear, model=backbone, model_name="", output_dir=str(tmp_path), dataset_name="ICBM",
+        dataset_percent=100, base_data_dir="", batch_size=BATCH_SIZE, data_cache_path=None, image_size=16,
+        epochs=6, epoch_length=1, num_workers=0, save_checkpoint_frequency=2, eval_period_iterations=0,
+        learning_rates=[0.01], autocast_dtype=torch.half, dataset_seed=0,
+    )
+    run(resume=False)
+    # The first access samples the feature shape before the training data loader starts.
+    reference_draws = draws[1:]
+    reference = torch.load(tmp_path / "model_final.pth")["model"]
+    assert len(reference_draws) == 6 * BATCH_SIZE
+    assert len(loads) == 1
+
+    (tmp_path / "last_checkpoint").write_text("model_0000001.pth")
+    draws.clear()
+    loads.clear()
+    run(resume=True)
+    assert len(loads) == 1
+    assert draws[1:] == reference_draws[2 * BATCH_SIZE:]
+    _assert_same_weights(torch.load(tmp_path / "model_final.pth")["model"], reference)
+
+    draws.clear()
+    run(resume=True)
+    assert draws == [0]  # resuming a finished run only needs the feature shape
 
 
 def _two_rank_worker(rank, backend, port, output_dir):

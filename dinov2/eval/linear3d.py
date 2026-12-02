@@ -333,12 +333,9 @@ def eval_linear(
     running_checkpoint_period,  # Period to update main checkpoint file
     eval_period,
     metric,
-    resume=True,
-    classifier_fpath=None,
+    checkpointer,
+    start_iter,
 ):
-    checkpointer = Checkpointer(linear_classifiers, output_dir, optimizer=optimizer, scheduler=scheduler)
-    start_iter = checkpointer.resume_or_load(classifier_fpath or "", resume=resume).get("iteration", -1) + 1
-
     periodic_checkpointer = PeriodicCheckpointer(checkpointer, checkpoint_period, max_iter=max_iter)
     iteration = start_iter
     logger.info("Starting training from iteration {}".format(start_iter))
@@ -347,21 +344,17 @@ def eval_linear(
 
     max_val_acc = -1
 
-    for data_dict in metric_logger.log_every(
-        train_data_loader,
-        10,
-        header,
-        max_iter,
-        start_iter,
-    ):
+    batches = ()
+    if start_iter < max_iter:
+        batches = metric_logger.log_every(train_data_loader, 10, header, max_iter, start_iter)
+    for data_dict in batches:
         data = data_dict['image'].cuda(non_blocking=True)
         labels = data_dict['label'].cuda(non_blocking=True)
 
         features = feature_model(data)
         outputs = linear_classifiers(features)
 
-        losses = {f"loss_{k}": nn.CrossEntropyLoss()(v, labels) for k, v in outputs.items()}
-        loss = sum(losses.values())
+        loss = sum(nn.functional.cross_entropy(logits, labels) for logits in outputs.values())
 
         # compute the gradients
         optimizer.zero_grad()
@@ -510,7 +503,13 @@ def run_eval_linear(
     optimizer = torch.optim.SGD(optim_param_groups, momentum=0.9, weight_decay=0)
     max_iter = epochs * epoch_length
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, max_iter, eta_min=0)
-    checkpointer = Checkpointer(linear_classifiers, output_dir, optimizer=optimizer, scheduler=scheduler)
+    checkpointer = Checkpointer(
+        linear_classifiers,
+        output_dir,
+        save_to_disk=distributed.is_main_process(),
+        optimizer=optimizer,
+        scheduler=scheduler,
+    )
     start_iter = checkpointer.resume_or_load(classifier_fpath or "", resume=resume).get("iteration", -1) + 1
 
     # train val test dataloaders
@@ -521,7 +520,7 @@ def run_eval_linear(
         shuffle=True,
         seed=seed,
         sampler_type=SamplerType.SHARDED_INFINITE,
-        sampler_advance=start_iter,
+        sampler_advance=start_iter * batch_size,
         drop_last=True,
         persistent_workers=True,
     )
@@ -561,8 +560,8 @@ def run_eval_linear(
         running_checkpoint_period=epoch_length,
         eval_period=eval_period_iterations,
         metric=metric,
-        resume=resume,
-        classifier_fpath=classifier_fpath,
+        checkpointer=checkpointer,
+        start_iter=start_iter,
     )
 
     # eval_linear has loaded the best model

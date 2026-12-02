@@ -152,16 +152,18 @@ def get_branges_scales(x, sample_drop_ratio=0.0):
     return brange, residual_scale_factor
 
 
+def _can_use_fused_indexing(x):
+    # xFormers 0.0.18's indexing kernels process aligned groups of 256 half-precision elements.
+    return x.is_cuda and x.dtype == torch.float16 and x.shape[-1] % 256 == 0
+
+
 def add_residual(x, brange, residual, residual_scale_factor, scaling_vector=None):
-    if scaling_vector is None:
-        x_flat = x.flatten(1)
-        residual = residual.flatten(1)
-        x_plus_residual = torch.index_add(x_flat, 0, brange, residual.to(dtype=x.dtype), alpha=residual_scale_factor)
-    else:
-        x_plus_residual = scaled_index_add(
-            x, brange, residual.to(dtype=x.dtype), scaling=scaling_vector, alpha=residual_scale_factor
-        )
-    return x_plus_residual
+    residual = residual.to(dtype=x.dtype)
+    if scaling_vector is not None:
+        if _can_use_fused_indexing(x):
+            return scaled_index_add(x, brange, residual, scaling=scaling_vector, alpha=residual_scale_factor)
+        residual = residual * scaling_vector
+    return torch.index_add(x, 0, brange, residual, alpha=residual_scale_factor)
 
 
 attn_bias_cache: Dict[Tuple, Any] = {}
@@ -182,9 +184,11 @@ def get_attn_bias_and_cat(x_list, branges=None):
         attn_bias._batch_sizes = batch_sizes
         attn_bias_cache[all_shapes] = attn_bias
 
-    if branges is not None:
+    if branges is not None and _can_use_fused_indexing(x_list[0]):
         cat_tensors = index_select_cat([x.flatten(1) for x in x_list], branges).view(1, -1, x_list[0].shape[-1])
     else:
+        if branges is not None:
+            x_list = [x.index_select(0, indices) for x, indices in zip(x_list, branges)]
         tensors_bs1 = tuple(x.reshape([1, -1, *x.shape[2:]]) for x in x_list)
         cat_tensors = torch.cat(tensors_bs1, dim=1)
 

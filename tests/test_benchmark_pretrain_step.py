@@ -102,6 +102,39 @@ def test_cpu_run_reports_wait_step_and_memory_for_both_pipelines(tmp_path, capsy
     assert gpu["transform"] < standard["transform"]
 
 
+def test_repeated_crop_sets_are_accounted_for_in_worker_and_loader_timings(tmp_path, monkeypatch):
+    cfg = bench.pipeline_config(_tiny_config(tmp_path), "gpu")
+    cfg.train.crop_sets_per_volume = 3
+    bench.populate_cache(cfg, num_workers=0)
+
+    # One worker batch reads two volumes and emits three training batches.
+    volumes = bench.make_dataset(cfg, augment=False)
+    reads = []
+
+    class CountReads:
+        def __len__(self):
+            return len(volumes)
+
+        def __getitem__(self, index):
+            reads.append(index)
+            return volumes[index]
+
+    monkeypatch.setattr(bench, "make_dataset", lambda cfg, augment: CountReads())
+    profile = bench.time_worker_free(cfg, n_batches=2)
+    assert len(reads) == profile["volumes_read"] == BATCH_SIZE
+    assert profile["samples"] == 3 * BATCH_SIZE
+    assert profile["voxels_per_sample"]["volume"] == sum(volumes[i].numel() for i in reads) / profile["samples"]
+    assert profile["voxels_per_sample"]["resize_out"] == CROP_VOXELS
+
+    iterations = []
+    run = bench.run_loop(cfg, 2, lambda batch, iteration: iterations.append(iteration), iterations=2, warmup=None)
+    assert run["warmup"] == 2 * 3
+    assert iterations == list(range(run["warmup"] + 2))
+    assert len(run["worker_peak_rss_mb"]) == 2
+    if sys.platform == "linux":
+        assert all(rss > 0 for rss in run["worker_peak_rss_mb"])
+
+
 def test_batches_of_both_pipelines_have_the_layout_the_model_step_reads(tmp_path):
     cfg = _tiny_config(tmp_path)
     assert bench.populate_cache(cfg, num_workers=0) == (4, 4)

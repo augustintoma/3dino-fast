@@ -423,9 +423,10 @@ class SSLMetaArch(nn.Module):
     def fsdp_synchronize_streams(self):
         if self.need_to_synchronize_fsdp_streams:
             torch.cuda.synchronize()
-            self.student.dino_head._streams = (
-                self.teacher.dino_head._streams
-            ) = self.student.backbone._streams = self.teacher.backbone._streams
+            backbone = self.teacher.backbone
+            for module in get_fsdp_modules(self):
+                module._streams = backbone._streams
+                module._stream_to_name = backbone._stream_to_name
             self.need_to_synchronize_fsdp_streams = False
 
     def update_teacher(self, m):

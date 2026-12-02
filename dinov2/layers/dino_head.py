@@ -37,8 +37,12 @@ class DINOHead(nn.Module):
         x = self.mlp(x)
         eps = 1e-6 if x.dtype == torch.float16 else 1e-12
         x = nn.functional.normalize(x, dim=-1, p=2, eps=eps)
-        x = self.last_layer(x)
-        return x
+        if self.last_layer.weight_v.dtype == torch.bfloat16:
+            # PyTorch 2.0 has no BF16 weight_norm kernel. Normalize the same checkpoint parameters in FP32.
+            direction = self.last_layer.weight_v.float()
+            scale = self.last_layer.weight_g.float() / direction.norm(dim=1, keepdim=True)
+            return nn.functional.linear(x, (direction * scale).to(torch.bfloat16))
+        return self.last_layer(x)
 
 
 def _build_mlp(nlayers, in_dim, bottleneck_dim, hidden_dim=None, use_bn=False, bias=True):

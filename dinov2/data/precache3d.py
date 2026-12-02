@@ -128,31 +128,31 @@ def is_cached(target):
         if os.path.isfile(target):
             with open(target, "rb") as f:
                 start = f.read(len(_ZIP_SIGNATURE))
-                if start and (start != _ZIP_SIGNATURE or zipfile.is_zipfile(f)):
+                if len(start) == len(_ZIP_SIGNATURE) and (start != _ZIP_SIGNATURE or zipfile.is_zipfile(f)):
                     return True
     except OSError:
         pass
     raise ValueError(f"{target} is not a complete, readable cache file: delete it and run again")
 
 
-def write_cache_file(dataset, index, staging):
+def write_cache_file(dataset, index, staging, overwrite=False):
     """
-    Computes the cached preprocessing of one volume and publishes its cache file, unless the file is there.
+    Computes the cached preprocessing of one volume and publishes its cache file.
 
     The file is what MONAI would write the first time training reads the volume. It is written in the staging
-    directory and gets its name as a hard link once it is complete. The name never shows a partial file, and
-    because a link cannot be made over an existing name, it never changes the file it stands for: when another
-    process (training, another run of this script) has published the file in the meantime, that file stays.
+    directory and normally gets its name as a hard link once it is complete. The name never shows a partial file, and
+    a concurrent publisher keeps its file unless the caller explicitly requests a rebuild.
 
     Args:
         dataset: Dataset whose cached transforms are the preprocessing.
         index: Index of the volume in the dataset.
         staging: A directory of this run on the file system of the cache directory.
+        overwrite: Replace even an existing cache file after the new one is complete.
     Returns:
         True if the cache file was written, False if it was there before this one was complete.
     """
     target = dataset.cache_dir / cache_file_name(dataset, index)
-    if is_cached(target):
+    if not overwrite and is_cached(target):
         return False
     result = dataset._pre_transform(deepcopy(dataset.data[index]))
     staged = Path(staging) / target.name
@@ -163,6 +163,9 @@ def write_cache_file(dataset, index, staging):
             pickle_module=look_up_option(dataset.pickle_module, SUPPORTED_PICKLE_MOD),
             pickle_protocol=dataset.pickle_protocol,
         )
+        if overwrite:
+            os.replace(staged, target)
+            return True
         try:
             os.link(staged, target)
         except FileExistsError:
@@ -178,7 +181,7 @@ def write_cache_file(dataset, index, staging):
         staged.unlink(missing_ok=True)
 
 
-def _cache_volume(dataset, staging, base_seed, index, name):
+def _cache_volume(dataset, staging, base_seed, overwrite, index, name):
     """
     Writes the cache file of one volume.
 
@@ -186,6 +189,7 @@ def _cache_volume(dataset, staging, base_seed, index, name):
         dataset: Dataset of the process that does the work.
         staging: Staging directory of the run.
         base_seed: Seed of the run.
+        overwrite: Whether the caller requested replacement of existing cache files.
         index: Index of the volume in the dataset.
         name: The cache file name the run expects for this index.
     Returns:
@@ -197,7 +201,7 @@ def _cache_volume(dataset, staging, base_seed, index, name):
         # the frame cached of a 4D volume is drawn from python's generator. Seeded for each volume, the choice
         # does not depend on which worker gets the volume, or on what that worker processed before
         random.seed(base_seed + index)
-        return write_cache_file(dataset, index, staging), None
+        return write_cache_file(dataset, index, staging, overwrite), None
     except Exception as e:  # one unreadable volume must not stop the others
         while e.__cause__ is not None:  # MONAI wraps the original error; report the original
             e = e.__cause__
@@ -216,7 +220,7 @@ def _end_with_parent():
     os._exit(1)
 
 
-def _init_worker(config, staging, base_seed):
+def _init_worker(config, staging, base_seed, overwrite):
     """
     Runs once in every worker process. The dataset is built here from the plain config instead of coming from
     the parent: its transforms hold lambdas, which cannot be pickled for a worker that is spawned, not forked.
@@ -227,7 +231,7 @@ def _init_worker(config, staging, base_seed):
     # one volume per core. It also keeps a forked worker away from the threads PyTorch may have started in the
     # parent, which do not exist in the worker: it would wait for them forever
     torch.set_num_threads(1)
-    _worker = make_pretrain_dataset(OmegaConf.create(config), augment=False), staging, base_seed
+    _worker = make_pretrain_dataset(OmegaConf.create(config), augment=False), staging, base_seed, overwrite
 
 
 def _cache_volume_in_worker(index, name):
@@ -318,12 +322,12 @@ def _run_in_workers(todo, num_workers, start_method, initargs, record):
                     )
 
 
-def _run_in_this_process(dataset, staging, base_seed, todo, record):
+def _run_in_this_process(dataset, staging, base_seed, overwrite, todo, record):
     """Processes the volumes in the calling process and records what became of each of them."""
     random_state = random.getstate()  # every volume seeds the generator; the caller gets its state back
     try:
         for index, name in todo:
-            record(index, *_cache_volume(dataset, staging, base_seed, index, name))
+            record(index, *_cache_volume(dataset, staging, base_seed, overwrite, index, name))
     finally:
         random.setstate(random_state)
 
@@ -336,7 +340,9 @@ def _voxels(item):
         return 0.0
 
 
-def build_cache(cfg, num_workers, shard_index=0, num_shards=1, log_every=30.0, seed=None, start_method=None):
+def build_cache(
+    cfg, num_workers, shard_index=0, num_shards=1, log_every=30.0, seed=None, start_method=None, overwrite=False
+):
     """
     Writes the cache file of every volume in the given shard that does not have one yet.
 
@@ -350,6 +356,7 @@ def build_cache(cfg, num_workers, shard_index=0, num_shards=1, log_every=30.0, s
             index of the volume in the dataset. Drawn for this run if None.
         start_method: How multiprocessing starts the worker processes: "fork", "spawn" or "forkserver". Its
             default on this platform if None.
+        overwrite: Rebuild and atomically replace existing files when explicitly requested.
     Returns:
         Number of cache files written, number that were already there or were published by another process in
         the meantime, and a list of {"index", "image", "error"} for failures.
@@ -384,7 +391,7 @@ def build_cache(cfg, num_workers, shard_index=0, num_shards=1, log_every=30.0, s
     n_cached, todo = 0, []
     for name, index in shard:
         try:
-            if is_cached(dataset.cache_dir / name):
+            if not overwrite and is_cached(dataset.cache_dir / name):
                 n_cached += 1
             else:
                 todo.append((index, name))
@@ -433,10 +440,10 @@ def build_cache(cfg, num_workers, shard_index=0, num_shards=1, log_every=30.0, s
         # inside the cache directory, so on its file system: a hard link gives a finished file its name
         with tempfile.TemporaryDirectory(dir=dataset.cache_dir, prefix=".precache-") as staging:
             if num_workers > 0:
-                initargs = (OmegaConf.to_container(cfg), staging, seed)
+                initargs = (OmegaConf.to_container(cfg), staging, seed, overwrite)
                 _run_in_workers(todo, num_workers, start_method, initargs, record)
             else:
-                _run_in_this_process(dataset, staging, seed, todo, record)
+                _run_in_this_process(dataset, staging, seed, overwrite, todo, record)
     failures.sort(key=lambda failure: failure["index"])
     return n_written, n_cached, failures
 

@@ -19,6 +19,7 @@ from monai.transforms import Compose, LoadImaged, ScaleIntensityRangePercentiles
 import torch
 
 import dinov2.distributed as distributed
+from dinov2.configs import pretraining_dataset_path
 
 from .augmentations import CropForegroundSwapSliceDims, DataAugmentationDINO3d
 from .collate import collate_crops_only, collate_data_and_cast
@@ -129,6 +130,7 @@ def make_pretrain_dataset(cfg, augment=True):
         The created dataset. With cfg.train.crop_sets_per_volume above 1, an item of the augmented dataset is
         the list of that many samples of the volume.
     """
+    dataset_path = pretraining_dataset_path(cfg)
     # Compose the loading and intensity scaling here to cache transforms in monai persistent dataset
     cached = make_cached_preprocessing()
     transforms = cached
@@ -138,7 +140,7 @@ def make_pretrain_dataset(cfg, augment=True):
         transforms = cached + [augmentation if count == 1 else RepeatedAugmentation(augmentation, count)]
     layout = local_window_layout(cfg)
     return make_dataset_3d(
-        dataset_path=cfg.train.dataset_path,
+        dataset_path=dataset_path,
         cache_path=cfg.train.cache_dir,
         data_min_axis_size=cfg.train.data_min_axis_size,
         transform=Compose(transforms),
@@ -161,10 +163,11 @@ def make_local_window_sampler(cfg, dataset, seed=0):
     """
     layout = local_window_layout(cfg)
     index = WindowIndex(cache_sources(dataset), layout.n_chunks)
-    if distributed.get_local_rank() == 0:
-        start_copier(cfg)
+    copier = start_copier(cfg) if distributed.get_local_rank() == 0 else None
     logger.info(f"sampler: local window in {layout.root}")
-    return LocalWindowSampler(layout=layout, index=index, seed=seed, samples_per_draw=crop_sets_per_volume(cfg))
+    return LocalWindowSampler(
+        layout=layout, index=index, seed=seed, samples_per_draw=crop_sets_per_volume(cfg), copier=copier
+    )
 
 
 def make_pretrain_collate(cfg, inputs_dtype):

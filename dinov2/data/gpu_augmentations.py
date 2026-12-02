@@ -5,9 +5,10 @@
 
 from __future__ import annotations
 
+from functools import lru_cache, partial
 import logging
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -80,13 +81,14 @@ def _build_1d_gaussian_kernels(
 ) -> Tuple[torch.Tensor, int]:
     """Build normalized 1D Gaussian kernels of shape ``(M, 1, K)`` for per-sample ``sigmas``."""
     device = sigmas.device
-    max_sigma = float(sigmas.max().item())
-    radius = max(1, min(max_radius, int(math.ceil(truncate * max_sigma))))
-    coords = torch.arange(-radius, radius + 1, device=device, dtype=torch.float32)  # (K,)
+    # The kernel shape is known on the host. Mask unused taps on the device.
+    support = (truncate * sigmas.max()).ceil().clamp(min=1, max=max_radius)
+    coords = torch.arange(-max_radius, max_radius + 1, device=device, dtype=torch.float32)  # (K,)
     denom = (2.0 * sigmas.clamp(min=1e-4).pow(2)).unsqueeze(1)  # (M, 1)
     weights = torch.exp(-(coords.unsqueeze(0).pow(2)) / denom)  # (M, K)
+    weights = weights.masked_fill(coords.abs() > support, 0.0)
     weights = weights / weights.sum(dim=1, keepdim=True).clamp(min=1e-8)
-    return weights.unsqueeze(1), radius  # (M, 1, K)
+    return weights.unsqueeze(1), max_radius  # (M, 1, K)
 
 
 def gaussian_smooth_3d_batched(
@@ -95,6 +97,7 @@ def gaussian_smooth_3d_batched(
     sigma_y: torch.Tensor,
     sigma_z: torch.Tensor,
     truncate: float = 4.0,
+    max_radius: int = 8,
 ) -> torch.Tensor:
     """Apply per-sample separable 3D Gaussian smoothing on ``(M, 1, H, W, D)`` via grouped Conv3d.
 
@@ -106,9 +109,9 @@ def gaussian_smooth_3d_batched(
         return x
     assert c == 1, f"Expected single-channel 3D volume, got C={c}"
 
-    kx, rx = _build_1d_gaussian_kernels(sigma_x, truncate=truncate)
-    ky, ry = _build_1d_gaussian_kernels(sigma_y, truncate=truncate)
-    kz, rz = _build_1d_gaussian_kernels(sigma_z, truncate=truncate)
+    kx, rx = _build_1d_gaussian_kernels(sigma_x, truncate=truncate, max_radius=max_radius)
+    ky, ry = _build_1d_gaussian_kernels(sigma_y, truncate=truncate, max_radius=max_radius)
+    kz, rz = _build_1d_gaussian_kernels(sigma_z, truncate=truncate, max_radius=max_radius)
 
     # Reshape (M, 1, H, W, D) -> (1, M, H, W, D) so groups=M applies unique sigma per sample
     out = x.float().transpose(0, 1)
@@ -128,6 +131,10 @@ def gaussian_smooth_3d_batched(
     return out.transpose(0, 1).contiguous()
 
 
+def _radius_for_sigma(sigma_range):
+    return max(1, min(8, math.ceil(4.0 * sigma_range[1])))
+
+
 def gaussian_sharpen_3d_batched(
     x: torch.Tensor,
     sigma1_range: Tuple[float, float] = (0.5, 1.0),
@@ -143,8 +150,8 @@ def gaussian_sharpen_3d_batched(
     s2 = torch.empty(m, 3, device=device).uniform_(*sigma2_range)
     alpha = torch.empty(m, 1, 1, 1, 1, device=device).uniform_(*alpha_range)
 
-    blurred = gaussian_smooth_3d_batched(x, s1[:, 0], s1[:, 1], s1[:, 2])
-    filter_blurred = gaussian_smooth_3d_batched(blurred, s2[:, 0], s2[:, 1], s2[:, 2])
+    blurred = gaussian_smooth_3d_batched(x, *s1.unbind(1), max_radius=_radius_for_sigma(sigma1_range))
+    filter_blurred = gaussian_smooth_3d_batched(blurred, *s2.unbind(1), max_radius=_radius_for_sigma(sigma2_range))
     return blurred + alpha * (blurred - filter_blurred)
 
 
@@ -158,21 +165,18 @@ def gibbs_noise_3d_batched(
         return x
     device = x.device
 
-    # Normalized squared radial k-space coordinates in [0, 1]
-    fh = torch.linspace(-1.0, 1.0, h, device=device, dtype=torch.float32)
-    fw = torch.linspace(-1.0, 1.0, w, device=device, dtype=torch.float32)
-    fd = torch.linspace(-1.0, 1.0, d, device=device, dtype=torch.float32)
-    gh, gw, gd = torch.meshgrid(fh, fw, fd, indexing="ij")
-    r2 = (gh * gh + gw * gw + gd * gd).unsqueeze(0).unsqueeze(0)  # (1, 1, H, W, D)
+    # fftfreq uses the same bin order as fftn, including the unique Nyquist bin.
+    fh, fw, fd = (torch.fft.fftfreq(n, d=0.5, device=device, dtype=torch.float32) for n in (h, w, d))
+    r2 = fh.square()[:, None, None] + fw.square()[None, :, None] + fd.square()[None, None, :]
 
     # alpha in [0, 1] controls high-frequency k-space truncation radius (1 - alpha)
     alpha = torch.empty(m, 1, 1, 1, 1, device=device, dtype=torch.float32).uniform_(*alpha_range)
     cutoff2 = (1.0 - alpha).clamp(min=0.05).pow(2) * 3.0  # max r2 at cube corner is 3.0
     k_mask = (r2 <= cutoff2).to(torch.float32)
 
-    kspace = torch.fft.fftshift(torch.fft.fftn(x.float(), dim=(-3, -2, -1)), dim=(-3, -2, -1))
+    kspace = torch.fft.fftn(x.float(), dim=(-3, -2, -1))
     kspace = kspace * k_mask
-    out = torch.fft.ifftn(torch.fft.ifftshift(kspace, dim=(-3, -2, -1)), dim=(-3, -2, -1)).real
+    out = torch.fft.ifftn(kspace, dim=(-3, -2, -1)).real
     return out
 
 
@@ -248,76 +252,56 @@ class GPUDataAugmentationDINO3d(nn.Module):
         self.rot90_prob = rot90_prob
         self.gaussian_smooth_sigma = gaussian_smooth_sigma
 
+    def _smooth(self, x):
+        sigmas = torch.empty(x.shape[0], 3, device=x.device).uniform_(*self.gaussian_smooth_sigma)
+        radius = _radius_for_sigma(self.gaussian_smooth_sigma)
+        return gaussian_smooth_3d_batched(x, *sigmas.unbind(1), max_radius=radius)
+
     @staticmethod
-    def _apply_geometric(x: torch.Tensor, flip_prob: float, rot90_prob: float) -> torch.Tensor:
+    def _add_noise(x):
+        stds = torch.empty(x.shape[0], 1, 1, 1, 1, device=x.device).uniform_(0.0, 0.002)
+        return x + torch.randn_like(x) * stds
+
+    def _augment(self, x, filter_prob, sharpen=False, gibbs=False):
+        # Pick crop indices on the CPU. One small transfer supplies every filter
+        # with its indices and lets us skip empty groups without waiting on CUDA.
         b = x.shape[0]
-        device = x.device
-        out = x.clone()
+        operations = []
+        flips = torch.rand(3, b, device="cpu") < self.flip_prob
+        for dim, selected in enumerate(flips, start=2):
+            operations.append((selected, partial(torch.flip, dims=(dim,))))
 
-        # Independent random flips along H, W, D
-        for dim in (2, 3, 4):
-            sel = torch.rand(b, device=device) < flip_prob
-            if bool(sel.any().item()):
-                out[sel] = torch.flip(out[sel], dims=(dim,))
-
-        # Independent random 90-degree rotations in (H, W), (W, D), (H, D)
-        for dims in ((2, 3), (3, 4), (2, 4)):
-            if out.shape[dims[0]] != out.shape[dims[1]]:
+        rotate = torch.rand(3, b, device="cpu") < self.rot90_prob
+        turns = torch.randint(1, 4, (3, b), device="cpu")
+        for plane, dims in enumerate(((2, 3), (3, 4), (2, 4))):
+            if x.shape[dims[0]] != x.shape[dims[1]]:
                 continue
-            sel = torch.rand(b, device=device) < rot90_prob
-            if bool(sel.any().item()):
-                ks = torch.randint(1, 4, (b,), device=device)
-                for k in (1, 2, 3):
-                    sub = sel & (ks == k)
-                    if bool(sub.any().item()):
-                        out[sub] = torch.rot90(out[sub], k=k, dims=dims)
-        return out
+            for k in (1, 2, 3):
+                selected = rotate[plane] & (turns[plane] == k)
+                operations.append((selected, partial(torch.rot90, k=k, dims=dims)))
 
-    @staticmethod
-    def _apply_intensity_oneof(x: torch.Tensor) -> torch.Tensor:
-        """Matches ``OneOf([RandAdjustContrast(0.8), RandGaussianNoise(0.8), RandHistogramShift(0.8)])``."""
-        b = x.shape[0]
-        device = x.device
-        out = x.float()
+        choice = torch.randint(3, (b,), device="cpu")
+        active = torch.rand(b, device="cpu") < 0.8
+        for i, op in enumerate((adjust_contrast_3d_batched, self._add_noise, histogram_shift_3d_batched)):
+            operations.append((active & (choice == i), op))
 
-        choice = torch.randint(0, 3, (b,), device=device)
-        apply_mask = torch.rand(b, device=device) < 0.8
+        filtered = torch.rand(b, device="cpu") < filter_prob
+        if sharpen:
+            smooth = torch.rand(b, device="cpu") < 0.5
+            operations.append((filtered & smooth, self._smooth))
+            operations.append((filtered & ~smooth, gaussian_sharpen_3d_batched))
+        else:
+            operations.append((filtered, self._smooth))
+        if gibbs:
+            operations.append((torch.rand(b, device="cpu") < 0.2, gibbs_noise_3d_batched))
 
-        c_mask = (choice == 0) & apply_mask
-        if bool(c_mask.any().item()):
-            out[c_mask] = adjust_contrast_3d_batched(out[c_mask], gamma_range=(0.5, 2.0))
-
-        n_mask = (choice == 1) & apply_mask
-        if bool(n_mask.any().item()):
-            m = int(n_mask.sum().item())
-            stds = torch.empty(m, 1, 1, 1, 1, device=device).uniform_(0.0, 0.002)
-            out[n_mask] = out[n_mask] + torch.randn_like(out[n_mask]) * stds
-
-        h_mask = (choice == 2) & apply_mask
-        if bool(h_mask.any().item()):
-            out[h_mask] = histogram_shift_3d_batched(out[h_mask], num_control_points=10)
-
-        return out
-
-    def _apply_smooth_or_sharpen(self, x: torch.Tensor, prob: float) -> torch.Tensor:
-        b = x.shape[0]
-        device = x.device
-        out = x.float()
-        active = torch.rand(b, device=device) < prob
-        if not bool(active.any().item()):
-            return out
-
-        use_smooth = active & (torch.rand(b, device=device) < 0.5)
-        use_sharpen = active & (~use_smooth)
-
-        if bool(use_smooth.any().item()):
-            m = int(use_smooth.sum().item())
-            sig = torch.empty(m, 3, device=device).uniform_(*self.gaussian_smooth_sigma)
-            out[use_smooth] = gaussian_smooth_3d_batched(out[use_smooth], sig[:, 0], sig[:, 1], sig[:, 2])
-
-        if bool(use_sharpen.any().item()):
-            out[use_sharpen] = gaussian_sharpen_3d_batched(out[use_sharpen])
-
+        groups = [mask.nonzero().flatten() for mask, _ in operations]
+        indices = torch.cat(groups).to(device=x.device, non_blocking=True)
+        groups = indices.split([group.numel() for group in groups])
+        out = x.to(dtype=torch.float32, copy=True)
+        for group, (_, op) in zip(groups, operations):
+            if group.numel():
+                out.index_copy_(0, group, op(out.index_select(0, group)))
         return out
 
     @torch.no_grad()
@@ -330,33 +314,22 @@ class GPUDataAugmentationDINO3d(nn.Module):
         half_b = global_crops.shape[0] // 2
         g1, g2 = global_crops[:half_b], global_crops[half_b:]
 
-        # Global crop 1: geometric -> intensity OneOf -> OneOf(Smooth(1.0), Sharpen(1.0))
-        g1 = self._apply_geometric(g1, self.flip_prob, self.rot90_prob)
-        g1 = self._apply_intensity_oneof(g1)
-        g1 = self._apply_smooth_or_sharpen(g1, prob=1.0)
-
-        # Global crop 2: geometric -> intensity OneOf -> OneOf(Smooth(0.1), Sharpen(0.1)) -> Gibbs(0.2)
-        g2 = self._apply_geometric(g2, self.flip_prob, self.rot90_prob)
-        g2 = self._apply_intensity_oneof(g2)
-        g2 = self._apply_smooth_or_sharpen(g2, prob=0.1)
-        gibbs_mask = torch.rand(g2.shape[0], device=g2.device) < 0.2
-        if bool(gibbs_mask.any().item()):
-            g2[gibbs_mask] = gibbs_noise_3d_batched(g2[gibbs_mask])
-
+        g1 = self._augment(g1, filter_prob=1.0, sharpen=True)
+        g2 = self._augment(g2, filter_prob=0.1, sharpen=True, gibbs=True)
         out_global = torch.cat([g1, g2], dim=0).to(dtype=orig_dtype)
 
         out_local = None
         if local_crops is not None and local_crops.numel() > 0:
-            loc = self._apply_geometric(local_crops, self.flip_prob, self.rot90_prob)
-            loc = self._apply_intensity_oneof(loc)
-            smooth_mask = torch.rand(loc.shape[0], device=loc.device) < 0.5
-            if bool(smooth_mask.any().item()):
-                m = int(smooth_mask.sum().item())
-                sig = torch.empty(m, 3, device=loc.device).uniform_(*self.gaussian_smooth_sigma)
-                loc[smooth_mask] = gaussian_smooth_3d_batched(loc[smooth_mask], sig[:, 0], sig[:, 1], sig[:, 2])
-            out_local = loc.to(dtype=orig_dtype)
+            out_local = self._augment(local_crops, filter_prob=0.5).to(dtype=orig_dtype)
 
         return out_global, out_local
+
+
+@lru_cache(maxsize=32)
+def _mask_ratio_bins(low, high, n_samples_masked, n_tokens):
+    edges = torch.linspace(low, high, n_samples_masked + 1, device="cpu", dtype=torch.float32)
+    upperbound = int((edges[1:] * n_tokens).long().sum())
+    return edges, upperbound
 
 
 @torch.no_grad()
@@ -373,18 +346,17 @@ def generate_masks_gpu(
     ``masks_weight``, ``upperbound``, ``n_masked_patches``) directly on ``device``.
     """
     n_samples_masked = int(batch_size * mask_probability)
-    probs = torch.linspace(mask_ratio_tuple[0], mask_ratio_tuple[1], n_samples_masked + 1, device=device)
+    edges, upperbound = _mask_ratio_bins(*mask_ratio_tuple, n_samples_masked, n_tokens)
 
     counts = torch.zeros(batch_size, dtype=torch.long, device=device)
-    upperbound = 0
     if n_samples_masked > 0:
+        probs = edges.to(device=device, non_blocking=True)
         prob_min = probs[:-1]
         prob_max = probs[1:]
         max_counts = (n_tokens * prob_max).long()
         rand_u = torch.rand(n_samples_masked, device=device)
         sampled_probs = prob_min + rand_u * (prob_max - prob_min)
         counts[:n_samples_masked] = torch.minimum((n_tokens * sampled_probs).long(), max_counts)
-        upperbound = int(max_counts.sum().item())
 
     # Shuffle which batch items receive masks
     perm = torch.randperm(batch_size, device=device)
@@ -396,11 +368,8 @@ def generate_masks_gpu(
     collated_masks = ranks < counts.unsqueeze(1)  # (B, N) bool
 
     mask_indices_list = collated_masks.flatten().nonzero(as_tuple=False).flatten()
-    masks_weight = (
-        (1.0 / collated_masks.sum(-1).clamp(min=1.0))
-        .unsqueeze(-1)
-        .expand_as(collated_masks)[collated_masks]
-    )
+    sample_weights = 1.0 / counts.clamp(min=1)
+    masks_weight = sample_weights.index_select(0, mask_indices_list // n_tokens)
     n_masked_patches = torch.full((1,), fill_value=mask_indices_list.shape[0], dtype=torch.long, device=device)
 
     return {

@@ -61,9 +61,9 @@ ibot:
 train:
   batch_size_per_gpu: 128
   data_min_axis_size: 24
-  dataset_path: '/home/txu/scratch/amgrp/dinov2_3d/dinov2_subset_datalist.json'
+  dataset_path: ''  # JSON datalist or precached manifest
   output_dir: ./output_test
-  saveckp_freq: 20
+  saveckp_freq: 3  # epochs between training checkpoints
   seed: 0
   num_workers: 32
   OFFICIAL_EPOCH_LENGTH: 1250

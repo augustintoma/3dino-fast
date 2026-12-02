@@ -15,6 +15,8 @@ from dinov2.eval.utils import all_gather_and_flatten
 import torch
 from torch.nn.parallel import DistributedDataParallel
 import json
+import logging
+import os
 from functools import partial
 from monai.losses import DiceCELoss, DiceLoss
 from monai.inferers import sliding_window_inference
@@ -210,6 +212,7 @@ def do_finetune(feature_model, autocast_dtype, args):
         resize_scale=args.resize_scale,
         min_int=min_int,
     )
+    num_ranks = distributed.get_global_size()
     train_ds, val_ds, test_ds, input_channels, num_classes = make_segmentation_dataset_3d(
         args.dataset_name,
         args.dataset_percent,
@@ -217,19 +220,15 @@ def do_finetune(feature_model, autocast_dtype, args):
         train_transforms,
         val_transforms,
         cache_dir,
-        args.batch_size
+        max(args.batch_size, num_ranks)
     )
-    num_ranks = distributed.get_global_size()
-    if len(train_ds) < num_ranks:
-        # the sharded sampler would give no rank a case, and would look for one forever
-        raise ValueError(f"{len(train_ds)} training cases are too few for {num_ranks} processes")
     train_loader = make_data_loader(
         dataset=train_ds,
         batch_size=args.batch_size,
         num_workers=args.num_workers,
         shuffle=True,
         seed=0,
-        sampler_type=SamplerType.SHARDED_INFINITE,
+        sampler_type=SamplerType.INFINITE,
         drop_last=False,
         persistent_workers=(args.num_workers > 0),
         collate_fn=list_data_collate
@@ -324,6 +323,7 @@ def do_finetune(feature_model, autocast_dtype, args):
         train_model = DistributedDataParallel(seg_model, static_graph=args.train_feature_model)
 
     best_val_dice = -1
+    best_path = os.path.join(args.output_dir, "best_model.pth")
     train_loss_sum = 0
     num_updates = 0
     iters_list = []
@@ -385,7 +385,7 @@ def do_finetune(feature_model, autocast_dtype, args):
                 best_val_dice = avg_val_dice
                 print(f"Saving best model with val dice: {best_val_dice} on iter: {it}")
                 if distributed.is_main_process():
-                    torch.save(seg_model.state_dict(), args.output_dir + "/best_model.pth")
+                    torch.save(seg_model.state_dict(), best_path)
 
             # set back to train mode
             seg_model.train()
@@ -397,7 +397,10 @@ def do_finetune(feature_model, autocast_dtype, args):
 
     # test
     if distributed.is_main_process():
-        seg_model.load_state_dict(torch.load(args.output_dir + "/best_model.pth"))
+        if best_val_dice > -1 and os.path.isfile(best_path):
+            seg_model.load_state_dict(torch.load(best_path, map_location="cpu"))
+        else:
+            logging.getLogger("dinov2").warning("No best checkpoint for this run. Testing the final weights.")
     if num_ranks > 1:
         # the other ranks have written no checkpoint: they take the best weights from rank zero
         for tensor in seg_model.state_dict().values():

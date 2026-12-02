@@ -268,7 +268,7 @@ def test_largest_volumes_are_processed_first(workspace, monkeypatch):
         json.dump(items, f)
 
     order = []
-    monkeypatch.setattr(precache3d, "write_cache_file", lambda dataset, index, staging: order.append(index) or True)
+    monkeypatch.setattr(precache3d, "write_cache_file", lambda dataset, index, staging, overwrite: order.append(index) or True)
     assert build_cache(cfg, num_workers=0) == (len(items), 0, [])
     assert order == [3, 1, 0, 4, 2]
 
@@ -398,6 +398,14 @@ def test_empty_and_truncated_files_are_reported_and_left_alone(workspace):
     (cache / names[2]).rmdir()
     assert build_cache(cfg, num_workers=2) == (3, 2, [])
     assert sorted(os.listdir(cache)) == sorted(names)
+
+
+@pytest.mark.parametrize("prefix", [b"P", b"PK", b"PK\x03"])
+def test_truncated_zip_header_is_not_a_cache_hit(tmp_path, prefix):
+    target = tmp_path / "partial.pt"
+    target.write_bytes(prefix)
+    with pytest.raises(ValueError, match="not a complete, readable cache file"):
+        precache3d.is_cached(target)
 
 
 def test_cache_file_in_the_older_format_of_torch_counts_as_cached(workspace):

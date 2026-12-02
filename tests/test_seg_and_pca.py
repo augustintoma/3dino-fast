@@ -60,7 +60,7 @@ def test_gpu_pca_feat_vector_matches_sklearn():
     )
     assert patch_num == (4, 4, 4)
     assert pca_vec.shape == (4, 4, 4, 5)
-    assert pca_vec.device == device
+    assert pca_vec.device == tokens.device
     assert pca_vec.min().item() >= -1e-6
     assert pca_vec.max().item() <= 1.0 + 1e-6
 

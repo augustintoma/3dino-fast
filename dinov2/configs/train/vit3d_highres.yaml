@@ -2,6 +2,7 @@ train:
   batch_size_per_gpu: 64
   data_min_axis_size: 48
   OFFICIAL_EPOCH_LENGTH: 125
+  saveckp_freq: 30  # keep the high-resolution checkpoint interval at 3,750 updates
 student:
   full_pretrained_weights: 'path/to/eval/training_124999/teacher_checkpoint.pth'
 crops:

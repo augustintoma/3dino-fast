@@ -4,6 +4,7 @@
 # This code is licensed under the CC BY-NC-ND 4.0 license
 # found in the LICENSE file in the root directory of this source tree.
 
+from math import prod
 from typing import Callable, Optional, Tuple, Union
 
 from torch import Tensor
@@ -80,8 +81,8 @@ class PatchEmbed3d(nn.Module):
         return x
 
     def flops(self) -> float:
-        Ho, Wo = self.patches_resolution
-        flops = Ho * Wo * self.embed_dim * self.in_chans * (self.patch_size[0] * self.patch_size[1])
-        if self.norm is not None:
-            flops += Ho * Wo * self.embed_dim
+        output_elements = self.num_patches * self.embed_dim
+        flops = output_elements * self.in_chans * prod(self.patch_size)
+        if not isinstance(self.norm, nn.Identity):
+            flops += output_elements
         return flops

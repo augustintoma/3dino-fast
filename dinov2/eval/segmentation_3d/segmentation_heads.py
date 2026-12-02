@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 from monai.networks.blocks.dynunet_block import UnetOutBlock
 from monai.networks.blocks.unetr_block import UnetrBasicBlock, UnetrPrUpBlock, UnetrUpBlock
-from .vit_adapter import ViTAdapter
+from .vit_adapter import ViTAdapter, stage_end_indices, upsample_trilinear
 
 
 class UNETRHead(nn.Module):
@@ -22,6 +22,9 @@ class UNETRHead(nn.Module):
 
         self.patch_size = self.feature_model.patch_embed.patch_size
         self.feat_size = [image_size // p for p in self.patch_size]
+        self.stage_ends = stage_end_indices(feature_model.n_blocks)
+        # The decoder upsamples its deepest feature map by two at each of four stages.
+        self.decoder_grid = (image_size // 16,) * 3
 
         # merges multi-channel input into a single vector output for each stage
         self.channel_merge1 = nn.Linear(self.hidden_size * self.input_channels, self.hidden_size)
@@ -119,6 +122,8 @@ class UNETRHead(nn.Module):
         new_view = [x.size(0)] + self.proj_view_shape
         x = x.view(new_view)
         x = x.permute(self.proj_axes).contiguous()
+        if x.shape[2:] != self.decoder_grid:
+            x = upsample_trilinear(x, size=self.decoder_grid)
         return x
 
     def forward_features_multi(self, x_in):
@@ -131,7 +136,7 @@ class UNETRHead(nn.Module):
         with self.autocast_ctx():
             x2, x3, x4, x = self.feature_model.get_intermediate_layers(
                 x_reshape,
-                n=[5, 11, 17, 23],
+                n=self.stage_ends,
                 return_class_token=False
             )
 

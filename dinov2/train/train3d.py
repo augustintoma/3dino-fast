@@ -191,6 +191,9 @@ def do_test(cfg, model, iteration):
 
 
 def do_train(cfg, model, resume=False):
+    checkpoint_epochs = cfg.train.saveckp_freq
+    if type(checkpoint_epochs) is not int or checkpoint_epochs < 1:
+        raise ValueError("train.saveckp_freq must be a positive number of whole epochs")
     model.train()
     # The crops are cast once, in the data loader workers, to the dtype the student backbone computes in.
     inputs_dtype = get_param_dtype(cfg.compute_precision.student.backbone)
@@ -218,7 +221,7 @@ def do_train(cfg, model, resume=False):
 
     periodic_checkpointer = PeriodicCheckpointer(
         checkpointer,
-        period=3750,
+        period=checkpoint_epochs * OFFICIAL_EPOCH_LENGTH,
         max_iter=max_iter,
         max_to_keep=3,
     )
@@ -312,7 +315,7 @@ def do_train(cfg, model, resume=False):
 
 
 def main(args):
-    cfg = setup_3d(args)
+    cfg = setup_3d(args, require_dataset=not args.eval_only)
 
     model = SSLMetaArch(cfg).to(torch.device("cuda"))
     model.prepare_for_distributed_training()

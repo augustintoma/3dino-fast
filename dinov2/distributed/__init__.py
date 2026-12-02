@@ -7,7 +7,7 @@ import os
 import random
 import re
 import socket
-from typing import Dict, List
+from typing import Dict
 import datetime
 
 import torch
@@ -122,25 +122,30 @@ def _collect_env_vars() -> Dict[str, str]:
     return {env_var: os.environ[env_var] for env_var in _TORCH_DISTRIBUTED_ENV_VARS if env_var in os.environ}
 
 
-def _is_slurm_job_process() -> bool:
-    return "SLURM_JOB_ID" in os.environ
+def _first_slurm_node(node_list: str) -> str:
+    # rack[01-02]gpu[1,3],gpu8 -> rack01gpu1
+    first_in_range = re.sub(r"\[(\d+)[^\]]*\]", r"\1", node_list)
+    return first_in_range.split(",", 1)[0]
 
 
-def _parse_slurm_node_list(s: str) -> List[str]:
-    nodes = []
-    # Extract "hostname", "hostname[1-2,3,4-5]," substrings
-    p = re.compile(r"(([^\[]+)(?:\[([^\]]+)\])?),?")
-    for m in p.finditer(s):
-        prefix, suffixes = s[m.start(2) : m.end(2)], s[m.start(3) : m.end(3)]
-        for suffix in suffixes.split(","):
-            span = suffix.split("-")
-            if len(span) == 1:
-                nodes.append(prefix + suffix)
-            else:
-                width = len(span[0])
-                start, end = int(span[0]), int(span[1]) + 1
-                nodes.extend([prefix + f"{i:0{width}}" for i in range(start, end)])
-    return nodes
+def _slurm_local_size(world_size: int) -> int:
+    layout = os.environ.get("SLURM_STEP_TASKS_PER_NODE") or os.environ.get("SLURM_TASKS_PER_NODE")
+    if layout:
+        node = int(os.environ.get("SLURM_NODEID", 0))
+        for group in layout.split(","):
+            match = re.fullmatch(r"(\d+)(?:\(x(\d+)\))?", group)
+            if match is None:
+                break
+            repeat = int(match[2] or 1)
+            if node < repeat:
+                return int(match[1])
+            node -= repeat
+        raise ValueError(f"Invalid Slurm task layout {layout!r} for this node")
+    nodes = int(os.environ.get("SLURM_STEP_NUM_NODES") or os.environ["SLURM_JOB_NUM_NODES"])
+    size, remainder = divmod(world_size, nodes)
+    if remainder:
+        raise ValueError("Uneven Slurm task distribution requires SLURM_STEP_TASKS_PER_NODE")
+    return size
 
 
 def _check_env_variable(key: str, new_value: str):
@@ -151,6 +156,7 @@ def _check_env_variable(key: str, new_value: str):
 
 class _TorchDistributedEnvironment:
     def __init__(self):
+        self.slurm_task = False
         self.master_addr = "127.0.0.1"
         self.master_port = 0
         self.rank = -1
@@ -158,18 +164,12 @@ class _TorchDistributedEnvironment:
         self.local_rank = -1
         self.local_world_size = -1
 
-        # if _is_slurm_job_process():
-        #     return self._set_from_slurm_env()
-
         env_vars = _collect_env_vars()
-        if not env_vars:
-            # Environment is not set
-            pass
-        elif len(env_vars) == len(_TORCH_DISTRIBUTED_ENV_VARS):
-            # Environment is fully set
+        if len(env_vars) == len(_TORCH_DISTRIBUTED_ENV_VARS):
             return self._set_from_preset_env()
-        else:
-            # Environment is partially set
+        if "SLURM_JOB_ID" in os.environ and "SLURM_PROCID" in os.environ:
+            return self._set_from_slurm_env()
+        if env_vars:
             collected_env_vars = ", ".join(env_vars.keys())
             raise RuntimeError(f"Partially set environment: {collected_env_vars}")
 
@@ -178,28 +178,23 @@ class _TorchDistributedEnvironment:
 
         raise RuntimeError("Can't initialize PyTorch distributed environment")
 
-    # Slurm job created with sbatch, submitit, etc...
     def _set_from_slurm_env(self):
-        # logger.info("Initialization from Slurm environment")
-        job_id = int(os.environ["SLURM_JOB_ID"])
-        node_count = int(os.environ["SLURM_JOB_NUM_NODES"])
-        nodes = _parse_slurm_node_list(os.environ["SLURM_JOB_NODELIST"])
-        assert len(nodes) == node_count
-
-        self.master_addr = nodes[0]
-        self.master_port = _get_master_port(seed=job_id)
+        self.slurm_task = True
+        nodes = os.environ.get("SLURM_STEP_NODELIST") or os.environ["SLURM_JOB_NODELIST"]
+        self.master_addr = os.environ.get("MASTER_ADDR") or _first_slurm_node(nodes)
+        self.master_port = _get_master_port(seed=int(os.environ["SLURM_JOB_ID"]))
         self.rank = int(os.environ["SLURM_PROCID"])
-        self.world_size = int(os.environ["SLURM_NTASKS"])
-        assert self.rank < self.world_size
+        self.world_size = int(os.environ.get("SLURM_STEP_NUM_TASKS") or os.environ["SLURM_NTASKS"])
         self.local_rank = int(os.environ["SLURM_LOCALID"])
-        self.local_world_size = self.world_size // node_count
-        assert self.local_rank < self.local_world_size
+        self.local_world_size = _slurm_local_size(self.world_size)
+        if not (0 <= self.rank < self.world_size and 0 <= self.local_rank < self.local_world_size):
+            raise ValueError("Slurm rank is outside the task layout for this step")
 
     # Single node job with preset environment (i.e. torchrun)
     def _set_from_preset_env(self):
         # logger.info("Initialization from preset environment")
         self.master_addr = os.environ["MASTER_ADDR"]
-        self.master_port = os.environ["MASTER_PORT"]
+        self.master_port = int(os.environ["MASTER_PORT"])
         self.rank = int(os.environ["RANK"])
         self.world_size = int(os.environ["WORLD_SIZE"])
         assert self.rank < self.world_size
@@ -253,7 +248,9 @@ def enable(*, set_cuda_current_device: bool = True, overwrite: bool = False, all
     torch_env.export(overwrite=overwrite)
 
     if set_cuda_current_device:
-        torch.cuda.set_device(torch_env.local_rank)
+        # Slurm may expose only the GPU assigned to this task.
+        task_bound_gpu = torch_env.slurm_task and torch.cuda.device_count() == 1
+        torch.cuda.set_device(0 if task_bound_gpu else torch_env.local_rank)
 
     if allow_nccl_timeout:
         # This allows to use torch distributed timeout in a NCCL backend

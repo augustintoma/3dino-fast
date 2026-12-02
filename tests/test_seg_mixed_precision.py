@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 import os
 import sys
+from contextlib import nullcontext
 from functools import partial
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -44,8 +45,7 @@ needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUD
 
 
 def make_vit():
-    # The decoders index the blocks of a ViT-L (depth 24) and the adapter expects its 112^3 position grid:
-    # keep both and shrink only the width.
+    # High-resolution ViT-L configuration with a smaller embedding for the AMP tests.
     torch.manual_seed(0)
     return DinoVisionTransformer3d(
         img_size=112, patch_size=16, in_chans=1, embed_dim=32, depth=24, num_heads=4, block_chunks=4
@@ -54,6 +54,28 @@ def make_vit():
 
 def make_head(name, autocast_ctx):
     return HEADS[name](make_vit(), 1, IMAGE_SIZE, NUM_CLASSES, autocast_ctx)
+
+
+@pytest.mark.parametrize("head_name", ["UNETR", "ViTAdapterUNETR"])
+@pytest.mark.parametrize("block_chunks,patch_size", [(0, 16), (2, 8)])
+def test_base_backbone_uses_all_four_stages(head_name, block_chunks, patch_size):
+    vit = DinoVisionTransformer3d(
+        img_size=96, patch_size=patch_size, in_chans=1, embed_dim=32,
+        depth=12, num_heads=4, block_chunks=block_chunks,
+    )
+    model = HEADS[head_name](vit, 1, IMAGE_SIZE, NUM_CLASSES, nullcontext).eval()
+    called = []
+    blocks = ([b for chunk in vit.blocks for b in chunk if not isinstance(b, nn.Identity)]
+              if block_chunks else vit.blocks)
+    for i, block in enumerate(blocks):
+        block.register_forward_hook(lambda *args, index=i: called.append(index))
+
+    head = model.feature_model if head_name == "ViTAdapterUNETR" else model
+    assert tuple(head.stage_ends) == (2, 5, 8, 11)
+    with torch.no_grad():
+        out = model(make_batch()["image"])
+    assert out.shape == (1, NUM_CLASSES, IMAGE_SIZE, IMAGE_SIZE, IMAGE_SIZE)
+    assert called == list(range(12))
 
 
 def make_batch(depth=IMAGE_SIZE):

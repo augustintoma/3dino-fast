@@ -8,6 +8,7 @@ import sys
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
 
+import pytest
 import torch
 from monai.transforms import GaussianSmooth
 
@@ -43,6 +44,18 @@ def test_gpu_augmentation_shapes_and_dtypes():
     assert len(list(aug.buffers())) == 0
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA synchronization check")
+def test_filter_dispatch_does_not_wait_for_cuda_scalars():
+    augment = GPUDataAugmentationDINO3d()
+    crops = torch.randn(8, 1, 8, 8, 8, device="cuda")
+    previous = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        augment(crops, crops)
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+
+
 def test_separable_gaussian_smooth_matches_monai_interior():
     torch.manual_seed(0)
     x = torch.randn(1, 1, 24, 24, 24, dtype=torch.float32)
@@ -55,6 +68,21 @@ def test_separable_gaussian_smooth_matches_monai_interior():
     const = torch.full((3, 1, 12, 12, 12), 0.75, dtype=torch.float32)
     sig3 = torch.tensor([0.5, 1.0, 1.5])
     assert torch.allclose(gaussian_smooth_3d_batched(const, sig3, sig3, sig3), const, atol=1e-5)
+
+
+@pytest.mark.parametrize("shape", [(16, 16, 16), (15, 16, 17)])
+def test_gibbs_preserves_dc_and_filters_whole_frequency_pairs(shape):
+    # Pass the fundamental along H and reject its second harmonic.
+    h, w, d = shape
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    angle = torch.arange(h, device=device) * (2 * torch.pi / h)
+    low = (0.7 + angle.cos() + angle.sin())[:, None, None].expand(h, w, d)
+    volume = (low + (2 * angle).cos()[:, None, None])[None, None]
+    filtered = gibbs_noise_3d_batched(volume, alpha_range=(0.9, 0.9))
+    assert torch.allclose(filtered[0, 0], low, atol=1e-6)
+
+    dc_only = gibbs_noise_3d_batched(volume, alpha_range=(1.0, 1.0))
+    assert torch.allclose(dc_only, torch.full_like(volume, 0.7), atol=1e-6)
 
 
 def test_sharpen_gibbs_contrast_histogram_finite():
@@ -108,6 +136,8 @@ def test_generate_masks_gpu_invariants():
     assert out["mask_indices_list"].numel() == int(per_sample.sum().item())
     assert int(out["n_masked_patches"].item()) == out["mask_indices_list"].numel()
     assert out["masks_weight"].numel() == out["mask_indices_list"].numel()
+    expected_weights = (1 / per_sample.clamp(min=1))[:, None].expand_as(masks)[masks]
+    assert torch.equal(expected_weights, out["masks_weight"])
     assert out["upperbound"] >= out["mask_indices_list"].numel()
 
 

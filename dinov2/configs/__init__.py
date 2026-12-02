@@ -22,3 +22,10 @@ def load_and_merge_config_3d(config_name: str):
     loaded_config = load_config(config_name)
     return OmegaConf.merge(default_config, loaded_config)
 
+
+def pretraining_dataset_path(cfg):
+    path = cfg.train.get("dataset_path")
+    if not path:
+        raise ValueError("Set train.dataset_path to the JSON datalist or precached manifest for pretraining.")
+    return path
+

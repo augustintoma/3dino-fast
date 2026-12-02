@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from functools import partial
 import gc
 import json
 import math
@@ -61,8 +62,10 @@ from torch.utils.data import Subset
 
 from dinov2.data import make_data_loader
 import dinov2.data.augmentations as augmentations
+from dinov2.data.crop_sets import RepeatedAugmentation, collate_crop_sets
 from dinov2.data.gpu_augmentations import GPUDataAugmentationDINO3d, generate_masks_gpu
 from dinov2.data.pretrain import (
+    crop_sets_per_volume,
     make_pretrain_augmentation,
     make_pretrain_collate,
     make_pretrain_data_loader,
@@ -112,8 +115,13 @@ def get_args_parser():
         "--iterations", type=int, default=20,
         help="timed iterations per run; the workers deliver one batch each in turn, so use a multiple of them",
     )
-    parser.add_argument("--warmup", type=int, default=3, help="iterations per run before the timed ones")
-    parser.add_argument("--worker-free-batches", type=int, default=2, help="batches of the pass without workers")
+    parser.add_argument(
+        "--warmup", type=int, help="untimed iterations (default: at least 3, enough to consume worker prefetch)",
+    )
+    parser.add_argument(
+        "--worker-free-batches", type=int, default=2,
+        help="training batches to profile without workers, rounded up to a whole number of crop-set groups",
+    )
     parser.add_argument("--data-only", action="store_true", help="do not run a model step")
     parser.add_argument("opts", nargs=argparse.REMAINDER, default=None, help="config overrides, as for train3d.py")
     return parser
@@ -165,7 +173,12 @@ def inputs_dtype(cfg):
 
 def sample_transform_and_collate(cfg):
     """Transform applied to a cached volume and collate function of the pipeline cfg selects, as in do_train."""
-    return make_pretrain_augmentation(cfg), make_pretrain_collate(cfg, inputs_dtype(cfg))
+    transform = make_pretrain_augmentation(cfg)
+    collate = make_pretrain_collate(cfg, inputs_dtype(cfg))
+    count = crop_sets_per_volume(cfg)
+    if count > 1:
+        return RepeatedAugmentation(transform, count), partial(collate_crop_sets, collate=collate, count=count)
+    return transform, collate
 
 
 def make_dataset(cfg, augment):
@@ -241,7 +254,9 @@ def time_worker_free(cfg, n_batches):
     volumes = make_dataset(cfg, augment=False)
     sample_transform, collate_fn = sample_transform_and_collate(cfg)
     batch_size = cfg.train.batch_size_per_gpu
-    n_samples = n_batches * batch_size
+    count = crop_sets_per_volume(cfg)
+    n_volumes = math.ceil(n_batches / count) * batch_size
+    n_samples = n_volumes * count
     order = torch.randperm(len(volumes), generator=torch.Generator().manual_seed(0)).tolist()
     seconds = {stage: np.zeros(2) for stage in ("read", "transform", "resize", "collate")}
     volume_voxels = 0
@@ -251,7 +266,7 @@ def time_worker_free(cfg, n_batches):
     try:
         with record_resizes() as resizes:
             samples = []
-            for i in range(n_samples):
+            for i in range(n_volumes):
                 start = _clocks()
                 volume = volumes[order[i % len(order)]]
                 read = _clocks()
@@ -277,6 +292,7 @@ def time_worker_free(cfg, n_batches):
     seconds["data_wait"] = seconds["read"] + seconds["transform"] + seconds["collate"]
     wall_ms, cpu_ms = ({stage: 1000 * value[i] / n_samples for stage, value in seconds.items()} for i in (0, 1))
     return {
+        "volumes_read": n_volumes,
         "samples": n_samples,
         "per_sample_ms": wall_ms,
         "per_sample_cpu_ms": cpu_ms,
@@ -420,6 +436,9 @@ def _summary(values):
 
 def run_loop(cfg, num_workers, step, iterations, warmup):
     """Run warmup + iterations training iterations on a new data loader and return what was measured."""
+    if warmup is None:
+        # The training loader prefetches one worker batch per worker. Each holds this many training batches.
+        warmup = max(3, num_workers * crop_sets_per_volume(cfg))
     loader = make_loader(cfg, num_workers)
     on_cuda = isinstance(step, TrainingStep)
     if on_cuda:
@@ -430,7 +449,6 @@ def run_loop(cfg, num_workers, step, iterations, warmup):
 
     start = time.perf_counter()
     batches = iter(loader)
-    workers = [child for child in multiprocessing.active_children() if child not in other_children]
     wait_ms, step_ms = [], []
     for iteration in range(warmup + iterations):
         asked = time.perf_counter()
@@ -441,6 +459,8 @@ def run_loop(cfg, num_workers, step, iterations, warmup):
             done = time.perf_counter()
         if iteration == 0:
             first_batch_s = received - start
+            # OneBatchAtATime starts its underlying DataLoader on the first next().
+            workers = [child for child in multiprocessing.active_children() if child not in other_children]
         if iteration >= warmup:
             wait_ms.append(1000 * (received - asked))
             step_ms.append(1000 * (done - received))
@@ -448,6 +468,7 @@ def run_loop(cfg, num_workers, step, iterations, warmup):
     total_ms = [wait + step for wait, step in zip(wait_ms, step_ms)]
     result = {
         "num_workers": num_workers,
+        "warmup": warmup,
         "iterations": iterations,
         "first_batch_s": first_batch_s,
         "data_wait_ms": _summary(wait_ms),
@@ -491,6 +512,7 @@ def benchmark(args):
             "config_file": args.config_file,
             "dataset_path": cfg.train.dataset_path,
             "batch_size": cfg.train.batch_size_per_gpu,
+            "crop_sets_per_volume": crop_sets_per_volume(cfg),
             "global_crops_size": cfg.crops.global_crops_size,
             "local_crops_size": cfg.crops.local_crops_size,
             "local_crops_number": cfg.crops.local_crops_number,
@@ -543,11 +565,11 @@ def print_report(report):
         )
         print(
             f"  the resizes are {worker_free['resize_fraction_of_data_wait']:.0%} of the data wait; they read "
-            f"{voxels['resize_in']:.2f}M voxels of a cached volume of {voxels['volume']:.2f}M and return "
-            f"{voxels['resize_out']:.2f}M"
+            f"{voxels['resize_in']:.2f}M voxels and return {voxels['resize_out']:.2f}M per sample. "
+            f"Cache reads average {voxels['volume']:.2f}M voxels per sample."
         )
         print(
-            "  workers  wait ms: mean  median     p90   step ms  total ms  wait/total  samples/s  first batch s"
+            "  workers  warmup  wait ms: mean  median     p90   step ms  total ms  wait/total  samples/s  first batch s"
             "  RSS MB: main  worker max  CUDA MB"
         )
         for run in pipeline["runs"]:
@@ -560,7 +582,7 @@ def print_report(report):
             }
             cells = {key: "-" if value is None else f"{value:.0f}" for key, value in cells.items()}
             print(
-                f"  {run['num_workers']:7d} {wait['mean']:14.0f} {wait['median']:7.0f} {wait['p90']:7.0f} "
+                f"  {run['num_workers']:7d} {run['warmup']:7d} {wait['mean']:14.0f} {wait['median']:7.0f} {wait['p90']:7.0f} "
                 f"{cells['step']:>9s} {run['total_ms']['mean']:9.0f} {run['data_wait_fraction']:11.0%} "
                 f"{run['samples_per_s']:10.2f} {run['first_batch_s']:14.1f} {cells['main']:>13s} "
                 f"{cells['worker']:>11s} {cells['cuda']:>8s}"

@@ -76,6 +76,34 @@ def test_get_cfg_from_args_cache_dir_precedence(tmp_path):
     assert get_cfg_from_args_3d(_make_args(None, ["train.cache_dir=/from/opts"])).train.cache_dir == "/from/opts"
     assert get_cfg_from_args_3d(_make_args("/data/cache", ["train.cache_dir=/from/opts"])).train.cache_dir == "/data/cache"
 
+    config_file = tmp_path / "cache.yaml"
+    config_file.write_text("train:\n  cache_dir: /from/yaml\n")
+    assert get_cfg_from_args_3d(_make_args(None)).train.cache_dir == "/from/yaml"
+    assert get_cfg_from_args_3d(_make_args("None")).train.cache_dir is None
+
+
+def test_default_dataset_path_is_required_only_for_pretraining(tmp_path):
+    from dinov2.data.pretrain import make_pretrain_dataset
+    from dinov2.utils.config import get_cfg_from_args_3d, setup_3d
+
+    config_file = os.path.join(REPO_ROOT, "dinov2", "configs", "ssl3d_default_config.yaml")
+    args = argparse.Namespace(config_file=config_file, output_dir=str(tmp_path), cache_dir=None, opts=[])
+    cfg = get_cfg_from_args_3d(args)
+    assert cfg.train.dataset_path == ""
+    with pytest.raises(ValueError, match="train.dataset_path"):
+        setup_3d(args, require_dataset=True)
+    with pytest.raises(ValueError, match="train.dataset_path"):
+        make_pretrain_dataset(cfg, augment=False)
+
+
+@pytest.mark.parametrize("norm_layer", [None, torch.nn.LayerNorm])
+def test_patch_embed_flops_includes_depth(norm_layer):
+    from dinov2.layers.patch_embed3d import PatchEmbed3d
+
+    layer = PatchEmbed3d((8, 15, 24), (2, 3, 4), in_chans=2, embed_dim=7, norm_layer=norm_layer)
+    outputs = 4 * 5 * 6 * 7
+    assert layer.flops() == outputs * 2 * 2 * 3 * 4 + (outputs if norm_layer else 0)
+
 
 def test_preprocessing_cache_dir_formatting():
     assert preprocessing_cache_dir(None, "seg", "BraTS", image_size=96) is None

@@ -13,7 +13,7 @@ from omegaconf import OmegaConf
 import dinov2.distributed as distributed
 from dinov2.logging import setup_logging
 from dinov2.utils import utils
-from dinov2.configs import dinov2_default_config_3d
+from dinov2.configs import dinov2_default_config_3d, pretraining_dataset_path
 
 
 logger = logging.getLogger("dinov2")
@@ -45,7 +45,7 @@ def get_cfg_from_args_3d(args):
     cfg = OmegaConf.load(args.config_file)
     cfg = OmegaConf.merge(default_cfg, cfg, OmegaConf.from_cli(args.opts))
     # "None" is no directory: configs saved before --cache-dir could be omitted store it for "no cache"
-    cache_dir = args.cache_dir if args.cache_dir not in (None, "None") else cfg.train.get("cache_dir")
+    cache_dir = cfg.train.get("cache_dir") if args.cache_dir is None else args.cache_dir
     cfg.train.cache_dir = None if cache_dir == "None" else cache_dir
     return cfg
 
@@ -64,11 +64,13 @@ def default_setup(args):
     logger.info("\n".join("%s: %s" % (k, str(v)) for k, v in sorted(dict(vars(args)).items())))
 
 
-def setup_3d(args):
+def setup_3d(args, *, require_dataset=False):
     """
     Create configs and perform basic setups for 3d training.
     """
     cfg = get_cfg_from_args_3d(args)
+    if require_dataset:
+        pretraining_dataset_path(cfg)
     os.makedirs(args.output_dir, exist_ok=True)
     default_setup(args)
     apply_scaling_rules_to_cfg(cfg)

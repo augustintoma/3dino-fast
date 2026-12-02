@@ -188,24 +188,24 @@ class ShardedInfiniteSampler(Sampler):
         self._start = distributed.get_global_rank() if start is None else start
         self._step = distributed.get_global_size() if step is None else step
         self._advance = advance
-        self._iter_count = 0
         self._shuffle_tensor_slice_fn = (
             _new_shuffle_tensor_slice if use_new_shuffle_tensor_slice else _shuffle_tensor_slice
         )
         _check_every_process_gets_samples(sample_count, self._step)
 
     def __iter__(self):
-        iter_count = self._advance // self._sample_count
-        if iter_count > 0:
-            self._advance -= iter_count * self._sample_count
-            self._iter_count += iter_count
-
+        if self._advance < 0:
+            raise ValueError("advance must be a nonnegative number of samples per rank")
         if self._shuffle:
-            iterator = self._shuffled_iterator()
+            # The shuffle drops the remainder, so every rank sees exactly this many samples per pass.
+            first_pass, skip = divmod(self._advance, self._sample_count // self._step)
+            iterator = self._shuffled_iterator(first_pass)
         else:
+            shard = range(self._start, self._sample_count, self._step)
+            skip = self._advance % len(shard)
             iterator = self._iterator()
 
-        yield from itertools.islice(iterator, self._advance, None)
+        yield from itertools.islice(iterator, skip, None)
 
     def _iterator(self):
         assert not self._shuffle
@@ -214,10 +214,10 @@ class ShardedInfiniteSampler(Sampler):
             iterable = range(self._sample_count)
             yield from itertools.islice(iterable, self._start, None, self._step)
 
-    def _shuffled_iterator(self):
+    def _shuffled_iterator(self, first_pass):
         assert self._shuffle
 
-        # Instantiate a generator here (rather than in the ctor) to be keep the class
+        # Instantiate a generator here (rather than in the ctor) to keep the class
         # picklable (requirement of mp.spawn)
         generator = torch.Generator()
 
@@ -226,13 +226,12 @@ class ShardedInfiniteSampler(Sampler):
         dtype = _get_torch_dtype(self._sample_count)
         perm = torch.randperm(self._sample_count, dtype=dtype, generator=generator)
 
-        while True:
+        for iter_count in itertools.count(first_pass):
             # Re-seed on each iteration to allow skipping whole permutations
-            seed = _make_seed(self._seed, self._start, self._iter_count)
+            seed = _make_seed(self._seed, self._start, iter_count)
             generator.manual_seed(seed)
 
             iterable = self._shuffle_tensor_slice_fn(
                 tensor=perm, start=self._start, step=self._step, generator=generator
             )
             yield from iterable
-            self._iter_count += 1

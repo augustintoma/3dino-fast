@@ -307,6 +307,38 @@ def test_resume_with_another_precision(tmp_path, train_on_cpu):
     assert resumed.fp16_scaler is None
 
 
+def test_training_checkpoint_frequency_in_epochs(tmp_path, train_on_cpu):
+    cfg = _make_cfg(tmp_path, "bf16", train={"saveckp_freq": 2}, optim={"epochs": 3})
+    train_on_cpu(cfg)
+    names = {path.name for path in (tmp_path / "output").glob("*.pth")}
+    # Three two-update epochs: the second epoch ends at iteration 3.
+    assert names == {"model_0000003.rank_0.pth", "model_final.rank_0.pth"}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("separate_head", [False, True])
+def test_fsdp_streams_shared_by_backbones_and_heads(one_gpu_process_group, separate_head):
+    model = SSLMetaArch.__new__(SSLMetaArch)
+    torch.nn.Module.__init__(model)
+    model.need_to_synchronize_fsdp_streams = True
+    names = ["backbone", "dino_head"] + (["ibot_head"] if separate_head else [])
+    for role in ("student", "teacher"):
+        modules = torch.nn.ModuleDict()
+        for name in names:
+            layer = torch.nn.Linear(2, 2).cuda()
+            if name == "backbone":
+                layer = torch.nn.Sequential(FSDP(layer))
+            modules[name] = FSDP(layer)
+            modules[name](torch.ones(1, 2, device="cuda"))  # FSDP creates streams on first use
+        setattr(model, role, modules)
+
+    streams = model.teacher.backbone._streams
+    assert streams and model.student.backbone._streams is not streams
+    model.fsdp_synchronize_streams()
+    assert all(module._streams is streams for module in FSDP.fsdp_modules(model))
+    assert model.need_to_synchronize_fsdp_streams is False
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("gpu_augmentations", [False, True], ids=["cpu_aug", "gpu_aug"])
 @pytest.mark.parametrize("precision", PRECISIONS)

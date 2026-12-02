@@ -175,7 +175,7 @@ def test_batches_that_arrive_together_are_mixed_with_the_ones_before_and_after()
     assert [batch for batch in OneBatchAtATime(loader(), seed=1)] != batches
 
 
-def test_local_window_counts_every_crop_set_as_a_use(config_with, tmp_path, monkeypatch):
+def test_local_window_knows_how_many_crop_sets_each_volume_produces(config_with, tmp_path, monkeypatch):
     monkeypatch.setattr(pretrain, "start_copier", lambda cfg: None)
     cfg = config_with(crop_sets_per_volume=3, local_window={"dir": str(tmp_path / "window"), "chunks": 4})
     sampler = make_local_window_sampler(cfg, make_pretrain_dataset(cfg), seed=0)

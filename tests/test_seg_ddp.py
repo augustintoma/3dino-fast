@@ -55,12 +55,17 @@ def make_case(split, index):
 class Crops(torch.utils.data.Dataset):
     """Training cases: a list of crops each, as RandCropByPosNegLabeld returns them."""
 
+    def __init__(self, minimum_size, loaded):
+        self.minimum_size = minimum_size
+        self.loaded = loaded
+
     def __len__(self):
-        return NUM_CASES["train"]
+        return max(NUM_CASES["train"], self.minimum_size)
 
     def __getitem__(self, index):
-        # the training sampler yields NumPy integers
-        return [make_case("train", CROPS_PER_CASE * int(index) + crop) for crop in range(CROPS_PER_CASE)]
+        index = int(index) % NUM_CASES["train"]
+        self.loaded.append(index)
+        return [make_case("train", CROPS_PER_CASE * index + crop) for crop in range(CROPS_PER_CASE)]
 
 
 class Cases(torch.utils.data.Dataset):
@@ -140,7 +145,7 @@ def run_rank(config):
     torch.manual_seed(rank)
     NUM_CASES["train"] = config["train_cases"]
 
-    loaded, losses, case_metrics, updates, created = [], [], [], [], {}
+    loaded, training_cases, losses, case_metrics, updates, created = [], [], [], [], [], {}
 
     def recording_head(head_class):
         def make_head(*args):
@@ -169,11 +174,14 @@ def run_rank(config):
     segmentation3d.UNETRHead = recording_head(TinyHead)
     segmentation3d.LinearDecoderHead = recording_head(TinyBatchNormHead)
     segmentation3d.make_segmentation_dataset_3d = lambda *args: (
-        Crops(), Cases("val", loaded), Cases("test", loaded), 1, NUM_CLASSES
+        Crops(args[-1], training_cases), Cases("val", loaded), Cases("test", loaded), 1, NUM_CLASSES
     )
 
     output_dir = os.path.join(workdir, f"output_rank{rank}")
     os.makedirs(output_dir)
+    if config.get("stale_checkpoint"):
+        with open(os.path.join(output_dir, "best_model.pth"), "wb") as f:
+            f.write(b"checkpoint from another run")
     args = argparse.Namespace(
         dataset_name="LA-SEG",
         dataset_percent=100,
@@ -181,13 +189,13 @@ def run_rank(config):
         cache_dir=None,
         segmentation_head=config["segmentation_head"],
         train_feature_model=config["train_feature_model"],
-        epochs=EPOCHS,
+        epochs=config.get("epochs", EPOCHS),
         epoch_length=EPOCH_LENGTH,
         eval_iters=EVAL_ITERS,
         warmup_iters=0,
         image_size=IMAGE_SIZE,
         resize_scale=1.0,
-        batch_size=2,
+        batch_size=config.get("batch_size", 2),
         num_workers=0,
         learning_rate=0.05,
         output_dir=output_dir,
@@ -205,6 +213,7 @@ def run_rank(config):
         "updates": len(updates),
         "scheduler_steps": created["scheduler"].last_epoch if "scheduler" in created else None,
         "losses": losses,
+        "training_cases": training_cases,
         # one case per batch and no workers: the cases were evaluated in the order in which they were loaded
         "evaluations": [
             [split, index, dice, list(per_cls_dice)]
@@ -413,11 +422,20 @@ def test_batch_norm_becomes_sync_batch_norm_on_two_ranks(tmp_path):
         assert report["error"] is None or "SyncBatchNorm layers only work with GPU modules" in report["error"]
 
 
-def test_fewer_training_cases_than_ranks_are_refused(tmp_path):
-    # the sharded sampler of the training loader would give neither rank a case and would never return
-    reports = run_ranks(tmp_path, world_size=2, check=False, train_cases=1)
-    for report in reports:
-        assert "1 training cases are too few for 2 processes" in report["error"]
+@pytest.mark.parametrize("num_cases", [1, 5])
+def test_every_training_case_is_used_across_ranks(tmp_path, num_cases):
+    reports = run_ranks(tmp_path, world_size=2, train_cases=num_cases, batch_size=1)
+    assert all(len(report["training_cases"]) == MAX_ITER for report in reports)
+    assert {case for report in reports for case in report["training_cases"]} == set(range(num_cases))
+
+
+@pytest.mark.parametrize("stale_checkpoint", [False, True])
+def test_zero_updates_evaluates_current_weights(tmp_path, stale_checkpoint):
+    reports = run_ranks(tmp_path, world_size=2, epochs=0, stale_checkpoint=stale_checkpoint)
+    assert all(report["updates"] == 0 for report in reports)
+    results = load_results(tmp_path)
+    assert results["val_dice_list"] == []
+    check_every_case_is_counted_once(reports, results)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

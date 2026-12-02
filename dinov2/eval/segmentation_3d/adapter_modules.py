@@ -222,9 +222,11 @@ def get_reference_points(spatial_shapes, device):
     return reference_points
 
 
-def deform_inputs(x):
+def deform_inputs(x, patch_grid=None):
     bs, c, h, w, d = x.shape
-    cache_key = (h, w, d, str(x.device))
+    if patch_grid is None:
+        patch_grid = (h // 16, w // 16, d // 16)
+    cache_key = (h, w, d, patch_grid, str(x.device))
     cached = _DEFORM_INPUTS_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -233,10 +235,10 @@ def deform_inputs(x):
     spatial_shapes1 = torch.as_tensor(shapes1_host, dtype=torch.long, device=x.device)
     _SPATIAL_SHAPES_HOST_CACHE[id(spatial_shapes1)] = shapes1_host
     level_start_index1 = torch.cat((spatial_shapes1.new_zeros((1,)), spatial_shapes1.prod(1).cumsum(0)[:-1]))
-    reference_points1 = get_reference_points([(h // 16, w // 16, d // 16)], x.device)
+    reference_points1 = get_reference_points([patch_grid], x.device)
     deform_inputs1 = [reference_points1, spatial_shapes1, level_start_index1]
 
-    shapes2_host = ((h // 16, w // 16, d // 16),)
+    shapes2_host = (patch_grid,)
     spatial_shapes2 = torch.as_tensor(shapes2_host, dtype=torch.long, device=x.device)
     _SPATIAL_SHAPES_HOST_CACHE[id(spatial_shapes2)] = shapes2_host
     level_start_index2 = torch.cat((spatial_shapes2.new_zeros((1,)), spatial_shapes2.prod(1).cumsum(0)[:-1]))
@@ -279,12 +281,14 @@ class DWConv(nn.Module):
         B, N, C = x.shape
         # 73 = 64 (4 * 4 * 4) + 8 (2 * 2 * 2) + 1 (1 * 1 * 1)
         n = N // 73
-        x1 = x[:, 0:64 * n, :].transpose(1, 2).view(B, C, H * 4, W * 4, D * 4).contiguous()
-        x2 = x[:, 64 * n:72 * n, :].transpose(1, 2).view(B, C, H * 2, W * 2, D * 2).contiguous()
-        x3 = x[:, 72 * n:, :].transpose(1, 2).view(B, C, H, W, D).contiguous()
-        x1 = self.dwconv(x1).flatten(2).transpose(1, 2)
-        x2 = self.dwconv(x2).flatten(2).transpose(1, 2)
-        x3 = self.dwconv(x3).flatten(2).transpose(1, 2)
+        # CUDA depthwise Conv3d in PyTorch 2.0 needs channels-last for its BF16 cuDNN kernel.
+        layout = torch.channels_last_3d if x.is_cuda and x.dtype == torch.bfloat16 else torch.contiguous_format
+        x1 = x[:, :64 * n, :].transpose(1, 2).view(B, C, H * 4, W * 4, D * 4)
+        x2 = x[:, 64 * n:72 * n, :].transpose(1, 2).view(B, C, H * 2, W * 2, D * 2)
+        x3 = x[:, 72 * n:, :].transpose(1, 2).view(B, C, H, W, D)
+        x1 = self.dwconv(x1.to(memory_format=layout)).flatten(2).transpose(1, 2)
+        x2 = self.dwconv(x2.to(memory_format=layout)).flatten(2).transpose(1, 2)
+        x3 = self.dwconv(x3.to(memory_format=layout)).flatten(2).transpose(1, 2)
         x = torch.cat([x1, x2, x3], dim=1)
         return x
 
