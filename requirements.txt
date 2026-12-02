@@ -13,3 +13,5 @@ monai==1.3.0
 nibabel==5.1.0
 scikit-learn
 torchio
+# optional: faster gzip decompression when the pretraining cache is built (zlib is used without it)
+isal

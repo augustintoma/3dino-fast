@@ -31,10 +31,11 @@ def random_select_time(x):
     return x
 
 
-def make_cached_preprocessing():
+def make_legacy_cached_preprocessing():
     """
-    Transforms applied once per volume. Their result is what MONAI writes to the cache directory,
-    so everything in this list must not depend on the crop configuration.
+    The cached preprocessing written as five separate transforms. It defines the result;
+    make_cached_preprocessing() computes the same tensor faster and falls back to this list
+    for inputs it does not handle.
     """
     return [
         LoadImaged(keys=["image"], ensure_channel_first=True),
@@ -44,6 +45,21 @@ def make_cached_preprocessing():
         ),  # replace NaNs with mean
         ScaleIntensityRangePercentilesd(keys=["image"], lower=0.05, upper=99.95, b_min=-1, b_max=1, clip=True),
         CropForegroundSwapSliceDims(select_fn=lambda x: x > -1),
+    ]
+
+
+def make_cached_preprocessing():
+    """
+    Transforms applied once per volume. Their result is what MONAI writes to the cache directory,
+    so everything in this list must not depend on the crop configuration.
+    """
+    from .fast_preprocess import LoadScaleCropForeground3d
+
+    # the parameters must match the ones in make_legacy_cached_preprocessing()
+    return [
+        LoadScaleCropForeground3d(
+            lower=0.05, upper=99.95, b_min=-1, b_max=1, fallback=make_legacy_cached_preprocessing()
+        ),
     ]
 
 

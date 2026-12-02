@@ -13,6 +13,7 @@ import torch  # noqa: E402
 
 from dinov2.configs import dinov2_default_config_3d  # noqa: E402
 from dinov2.data.augmentations import CropForegroundSwapSliceDims, DataAugmentationDINO3d  # noqa: E402
+from dinov2.data.fast_preprocess import LoadScaleCropForeground3d  # noqa: E402
 from dinov2.data.pretrain import make_pretrain_data_loader, make_pretrain_dataset  # noqa: E402
 
 
@@ -54,19 +55,24 @@ def test_pipeline_is_the_one_train3d_used_to_build(workspace):
     dataset = make_pretrain_dataset(cfg)
 
     assert len(dataset) == len(items)
-    assert dataset.cache_n_trans == 5
-    load, select_time, nan_fix, scale, crop, augment = dataset.transform.transforms
+    assert dataset.cache_n_trans == 1
+    preprocess, augment = dataset.transform.transforms
+    assert isinstance(preprocess, LoadScaleCropForeground3d)
+    assert (preprocess.lower, preprocess.upper, preprocess.b_min, preprocess.b_max) == (0.05, 99.95, -1, 1)
+    assert isinstance(augment, DataAugmentationDINO3d)
+    assert (augment.global_crops_size, augment.local_crops_size, augment.local_crops_number) == (32, 16, 8)
+
+    # the five transforms train3d used to build are kept as the reference and the fallback of the single one
+    load, select_time, nan_fix, scale, crop = preprocess.fallback
     assert isinstance(load, LoadImaged) and isinstance(select_time, Lambdad) and isinstance(nan_fix, Lambdad)
     assert isinstance(scale, ScaleIntensityRangePercentilesd)
     assert (scale.scaler.lower, scale.scaler.upper) == (0.05, 99.95)
     assert (scale.scaler.b_min, scale.scaler.b_max, scale.scaler.clip) == (-1, 1, True)
     assert isinstance(crop, CropForegroundSwapSliceDims)
-    assert isinstance(augment, DataAugmentationDINO3d)
-    assert (augment.global_crops_size, augment.local_crops_size, augment.local_crops_number) == (32, 16, 8)
 
     # without the augmentation the dataset returns what is cached
     cached_only = make_pretrain_dataset(cfg, augment=False)
-    assert len(cached_only.transform.transforms) == 5
+    assert len(cached_only.transform.transforms) == 1
     volume = cached_only[0]
     assert volume.dtype == torch.float32 and volume.shape[0] == 1
     assert tuple(volume.shape[1:]) != tuple(items[0]["shape"])  # the constant border was cropped
