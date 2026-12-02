@@ -104,6 +104,7 @@ optim:
   layerwise_decay: 0.9
   adamw_beta1: 0.9
   adamw_beta2: 0.999
+  adamw_fused: false  # true: update with torch's fused AdamW kernel (CUDA parameters only) instead of foreach
 crops:
   global_crops_in_slice_scale:
   - 0.48

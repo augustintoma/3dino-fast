@@ -65,8 +65,60 @@ For python-based LazyConfig, use "path.key=value".
     return parser
 
 
+class FusedAdamW(torch.optim.AdamW):
+    """AdamW that updates each parameter group with one call of torch's fused CUDA kernel (optim.adamw_fused).
+
+    Only the kernel is meant to differ from the default optimizer. The comments say what torch 2.0.0 would do
+    differently with a plain ``torch.optim.AdamW(fused=True)`` in this training loop. Parameters the kernel cannot
+    update (anything but floating point tensors on CUDA) are an error, there is no fallback.
+    """
+
+    def __init__(self, params_groups, betas):
+        # torch rejects foreach=True next to fused only as a constructor argument. In a group, which is where
+        # SSLMetaArch.get_maybe_fused_params_for_submodel() sets it, fused silently wins, and a group that already
+        # has a "fused" entry keeps it whatever the constructor is told. Set both where step() reads them.
+        params_groups = [{**group, "foreach": False, "fused": True} for group in params_groups]
+        try:
+            super().__init__(params_groups, betas=betas, foreach=False, fused=True)
+        except RuntimeError as error:
+            raise RuntimeError(
+                f"optim.adamw_fused=true cannot be used with these parameters: {error} (torch {torch.__version__}). "
+                "Move the model to its CUDA device before building the optimizer, or set optim.adamw_fused=false."
+            ) from error
+        # A fused optimizer sets this flag, and GradScaler.step() then leaves the inf/NaN check to the kernel. On
+        # torch 2.0.0 that loses the check here: step() repeats it on the local rank only, replacing the result
+        # that ShardedGradScaler.unscale_() reduced over all ranks, and _fused_adamw() ignores it once the
+        # gradients are unscaled, as they are for clipping. A step with non-finite gradients would be applied.
+        # Without the flag the scaler skips that step itself, as it does for the default optimizer.
+        self._step_supports_amp_scaling = False
+
+    def state_dict(self):
+        # Optimizer.load_state_dict() takes the options of every group from the checkpoint. Keep the choice of
+        # implementation out of it: the configuration decides, and a run resumed with optim.adamw_fused=false
+        # must not find itself on the fused kernel.
+        state_dict = super().state_dict()
+        state_dict["param_groups"] = [
+            {k: v for k, v in group.items() if k not in ("foreach", "fused")} for group in state_dict["param_groups"]
+        ]
+        return state_dict
+
+    def load_state_dict(self, state_dict):
+        super().load_state_dict(state_dict)
+        for group in self.param_groups:
+            group.update(foreach=False, fused=True)
+        # The kernel reads "step" on the device of its parameter, where torch creates it with shape (1,). A loaded
+        # one stays where the checkpoint was read to (the CPU) on torch 2.0.0, and the default optimizer stores a
+        # scalar.
+        for p, state in self.state.items():
+            state["step"] = state["step"].to(p.device, torch.float32).reshape(1)
+
+
 def build_optimizer(cfg, params_groups):
-    return torch.optim.AdamW(params_groups, betas=(cfg.optim.adamw_beta1, cfg.optim.adamw_beta2))
+    betas = (cfg.optim.adamw_beta1, cfg.optim.adamw_beta2)
+    if cfg.optim.get("adamw_fused", False):
+        logger.info("Using the fused AdamW kernel (optim.adamw_fused).")
+        return FusedAdamW(params_groups, betas=betas)
+    return torch.optim.AdamW(params_groups, betas=betas)
 
 
 def build_schedulers(cfg):
