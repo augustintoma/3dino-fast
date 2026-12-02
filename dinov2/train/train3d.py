@@ -252,6 +252,24 @@ def do_train(cfg, model, resume=False):
         optimizer.zero_grad(set_to_none=True)
         loss_dict = model.forward_backward(data, teacher_temp=teacher_temp)
 
+        # Coalesce distributed all_reduce and host sync into a single stacked tensor transfer. It comes before
+        # the update so that a non-finite loss stops every process at this iteration, while the student, the
+        # optimizer state and the EMA teacher are still those of the last good iteration.
+        loss_keys = list(loss_dict.keys())
+        loss_vec = torch.stack([loss_dict[k].detach().float() for k in loss_keys])
+        world_size = distributed.get_global_size()
+        if world_size > 1:
+            torch.distributed.all_reduce(loss_vec)
+        # Divide on the host, in double precision, to log exactly v.item() / world_size for each loss: a float32
+        # division on the device rounds that differently unless the world size is a power of two
+        loss_dict_reduced = {k: v / world_size for k, v in zip(loss_keys, loss_vec.tolist())}
+        losses_reduced = sum(loss_dict_reduced.values())
+
+        # isfinite and not isnan: the gradients of an infinite loss are no more usable than those of a NaN
+        if not math.isfinite(losses_reduced):
+            logger.info(f"NaN detected at iteration {iteration}: {loss_dict_reduced}")
+            raise AssertionError
+
         # clip gradients
         if fp16_scaler is not None:
             if cfg.optim.clip_grad:
@@ -268,21 +286,6 @@ def do_train(cfg, model, resume=False):
 
         # perform teacher EMA update
         model.update_teacher(mom)
-
-        # Coalesce distributed all_reduce and host sync into a single stacked tensor transfer
-        loss_keys = list(loss_dict.keys())
-        loss_vec = torch.stack([loss_dict[k].detach().float() for k in loss_keys])
-        world_size = distributed.get_global_size()
-        if world_size > 1:
-            torch.distributed.all_reduce(loss_vec)
-            loss_vec.div_(world_size)
-        loss_vals = loss_vec.tolist()
-        loss_dict_reduced = dict(zip(loss_keys, loss_vals))
-
-        if math.isnan(sum(loss_vals)):
-            logger.info("NaN detected")
-            raise AssertionError
-        losses_reduced = sum(loss_vals)
 
         metric_logger.update(lr=lr)
         metric_logger.update(wd=wd)
