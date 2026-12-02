@@ -54,6 +54,9 @@ def _extract_post_transforms(transform: Optional[Callable], skip_n: Optional[int
         return transform
 
     if skip_n is not None:
+        if skip_n > len(sub_transforms):
+            # CacheNTransDataset refuses such a pipeline too; skipping all of it would drop the augmentation silently
+            raise ValueError(f"cannot skip {skip_n} cached transforms: the pipeline has {len(sub_transforms)}")
         remaining = list(sub_transforms[skip_n:])
     else:
         # Find the last transform in the leading prefix that belongs to the
@@ -104,13 +107,16 @@ class FastNpyPretrainDataset(Dataset):
 
     Expects datalist entries emitted by ``tools/precache_3d.py --task pretrain --mode fast-npy``,
     each containing ``{"cached_image": "/path/to/ab/cd/<hash>.npy", ...}``.
+
+    ``transform`` is the pipeline of training. Its first ``skip_n_transforms`` transforms are the cached ones
+    (``cache_n_trans`` of ``CacheNTransDataset``): the ``.npy`` files hold their result, so they are not run.
     """
 
     def __init__(
         self,
         data: List[Dict[str, Any]],
         transform: Optional[Callable] = None,
-        skip_n_transforms: int = 5,
+        skip_n_transforms: int = 0,
         output_dtype: Optional[torch.dtype] = torch.float32,
         use_mmap: bool = False,
     ) -> None:

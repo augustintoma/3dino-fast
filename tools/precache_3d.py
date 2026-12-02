@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """Offline parallel CPU/GPU 3D dataset pre-caching pipeline for 3DINO.
 
-Replaces slow lazy CPU-only MONAI caching with a 3-stage pipeline:
+``--mode monai`` (the default, pretraining only) fills the cache directory of training ahead of time.
+MONAI runs the cached transforms of training in parallel CPU workers, so every ``<hash>.pt`` is the
+float32 ``MetaTensor`` (voxels, affine, header fields, applied operations) that ``CacheNTransDataset``
+would write on first use. Train with the same datalist and ``--cache-dir``.
+
+``--mode fast-npy`` is opt-in. It replaces slow lazy CPU-only MONAI caching with a 3-stage pipeline whose
+voxels are close to MONAI's but not identical, stored as plain arrays without metadata:
   1. Parallel readers decompress NIfTI volumes using Intel ISA-L (``isal.igzip``)
      when installed, read raw ``nibabel`` arrays without ``float64`` upcasting,
      and slice 4D NIfTI series to a single frame through ``ArrayProxy``.
@@ -9,16 +15,23 @@ Replaces slow lazy CPU-only MONAI caching with a 3-stage pipeline:
      integer NaN-check skip, exact dual-percentile scaling (histogram narrowing
      on CUDA without the 16M-voxel ``torch.quantile`` limit), canonical RAS
      reorientation, 3D spacing resampling, foreground cropping + slice-axis
-     permutation, and FP16 / uint8 downcasting.
-  3. Atomic writers save compact contiguous ``.npy`` files into 2-level sharded
-     subdirectories (``cache_dir/ab/cd/<hash>_img.npy``) — or drop-in MONAI
-     ``<hash>.pt`` cache files when ``--mode monai`` is selected.
+     permutation, and uint8 label downcasting.
+  3. Atomic writers save compact contiguous ``.npy`` files (FP32, or FP16 with
+     ``--dtype float16``) into 2-level sharded subdirectories
+     (``cache_dir/ab/cd/<hash>_img.npy``) and a manifest to train from in place of the datalist.
 
-Example (pretraining):
+Example (pretraining, the cache files of MONAI):
     PYTHONPATH=. python tools/precache_3d.py \
         --datalist /path/to/pretrain_datalist.json \
         --cache-dir /fast_nvme/3dino_cache \
-        --task pretrain \
+        --min-axis-size 24 \
+        --num-readers 16
+
+Example (pretraining, FP16 .npy files):
+    PYTHONPATH=. python tools/precache_3d.py \
+        --datalist /path/to/pretrain_datalist.json \
+        --cache-dir /fast_nvme/3dino_npy_cache \
+        --mode fast-npy \
         --dtype float16 \
         --min-axis-size 24 \
         --num-readers 16
@@ -27,6 +40,7 @@ Example (segmentation finetuning):
     PYTHONPATH=. python tools/precache_3d.py \
         --datalist /path/to/BTCV_100_datalist.json \
         --cache-dir /fast_nvme/btcv_cache \
+        --mode fast-npy \
         --task segmentation \
         --dataset-name BTCV \
         --image-size 112 \
@@ -46,6 +60,7 @@ import os
 from pathlib import Path
 import pickle
 import random
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -488,11 +503,12 @@ def gpu_crop_foreground(
         d0, d1 = int(d_idx[0]), int(d_idx[-1]) + 1
     else:
         fg = (img[0] > min_int) if img.shape[0] == 1 else (img > min_int).any(dim=0)  # (H, W, D)
-        h_idx = torch.nonzero(fg.any(dim=(1, 2)), as_tuple=False)
+        # one dimension per any(): the pinned PyTorch 2.0 does not reduce over a tuple of dimensions
+        h_idx = torch.nonzero(fg.any(dim=2).any(dim=1), as_tuple=False)
         if h_idx.numel() == 0:
             return img.contiguous(), [t.contiguous() for t in (extra_tensors or [])]
-        w_idx = torch.nonzero(fg.any(dim=(0, 2)), as_tuple=False)
-        d_idx = torch.nonzero(fg.any(dim=(0, 1)), as_tuple=False)
+        w_idx = torch.nonzero(fg.any(dim=2).any(dim=0), as_tuple=False)
+        d_idx = torch.nonzero(fg.any(dim=1).any(dim=0), as_tuple=False)
         h0, h1 = int(h_idx[0].item()), int(h_idx[-1].item()) + 1
         w0, w1 = int(w_idx[0].item()), int(w_idx[-1].item()) + 1
         d0, d1 = int(d_idx[0].item()), int(d_idx[-1].item()) + 1
@@ -582,7 +598,7 @@ def process_pretrain_on_device(
     min_int: float,
     rng: random.Random,
 ) -> Dict[str, Any]:
-    """Execute the 5 pretraining cached transforms on GPU or CPU."""
+    """Reimplement the cached pretraining transforms on GPU or CPU (``--mode fast-npy``)."""
     arr, slope, inter, _affine, _zooms = loaded["images"][0]
     was_integer = arr.dtype.kind in ("i", "u")
     img = _to_gpu_float32(arr, slope, inter, device)
@@ -767,12 +783,57 @@ def monai_cache_key(item: Dict[str, Any]) -> str:
 def save_monai_pt_atomic(cache_dir: Path, item: Dict[str, Any], payload: Any) -> str:
     """Write a MONAI ``PersistentDataset``/``CacheNTransDataset``-compatible ``<hash>.pt`` file."""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    key_hex = monai_cache_key(item)
-    final_path = cache_dir / f"{key_hex}.pt"
-    tmp_path = cache_dir / f".{key_hex}.{os.getpid()}.{threading.get_ident()}.tmp.pt"
-    torch.save(payload, tmp_path)
-    os.replace(tmp_path, final_path)
+    final_path = cache_dir / f"{monai_cache_key(item)}.pt"
+    # torch.save names the archive inside the file after the file. Staged under its final name, as MONAI stages
+    # it, the file is byte for byte the one MONAI writes.
+    with tempfile.TemporaryDirectory(dir=cache_dir, prefix=".precache-") as staging:
+        tmp_path = Path(staging) / final_path.name
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, final_path)
     return str(final_path)
+
+
+def monai_cached_transforms(rng: random.Random) -> List[Callable]:
+    """Return the transforms whose result training caches: the cached prefix of dinov2/train/train3d.py.
+
+    The only difference is that the frame kept of a 4D series is drawn from ``rng`` instead of Python's
+    global generator, so that the choice can be seeded per volume, whichever worker gets the volume.
+    """
+    from monai.transforms import Lambdad, LoadImaged, ScaleIntensityRangePercentilesd
+
+    from dinov2.data.augmentations import CropForegroundSwapSliceDims
+
+    def random_select_time(x):
+        # if time axis exists, select random time slice
+        if x.shape[0] > 1:
+            t = rng.randint(0, x.shape[0] - 1)
+            x = x[t:t + 1]
+        return x
+
+    return [
+        LoadImaged(keys=["image"], ensure_channel_first=True),
+        Lambdad(keys=["image"], func=random_select_time),
+        Lambdad(
+            keys=["image"], func=lambda x: torch.nan_to_num(x, torch.nanmean(x).item())
+        ),  # replace NaNs with mean
+        ScaleIntensityRangePercentilesd(keys=["image"], lower=0.05, upper=99.95, b_min=-1, b_max=1, clip=True),
+        CropForegroundSwapSliceDims(select_fn=lambda x: x > -1),
+    ]
+
+
+def write_monai_cache_file(cache_dir: Path, item: Dict[str, Any], frame_seed: int) -> str:
+    """Write the ``<hash>.pt`` that MONAI would write for ``item`` on first use, computed by MONAI itself.
+
+    A ``CacheNTransDataset`` without a cache directory returns what it would otherwise store: the float32
+    ``MetaTensor`` of the cached transforms with its affine, header fields and applied operations. Nothing
+    of this tool is in the file, which is published under the name MONAI looks up.
+    """
+    from monai.data import CacheNTransDataset
+    from monai.transforms import Compose
+
+    transforms = monai_cached_transforms(random.Random(frame_seed))
+    dataset = CacheNTransDataset([item], Compose(transforms), cache_n_trans=len(transforms), cache_dir=None)
+    return save_monai_pt_atomic(cache_dir, item, dataset[0])
 
 
 def make_cache_key(item: Dict[str, Any], salt: str) -> str:
@@ -781,44 +842,24 @@ def make_cache_key(item: Dict[str, Any], salt: str) -> str:
 
 
 def _write_outputs(
-    mode: str,
-    task: str,
     cache_dir: Path,
     cache_key: str,
     item: Dict[str, Any],
     processed: Dict[str, Any],
 ) -> Dict[str, Any]:
     out_entry = dict(item)
-    if mode == "fast-npy":
-        img_path = sharded_path(cache_dir, cache_key, "_img.npy")
-        out_entry["cached_image"] = save_npy_atomic(img_path, processed["image"])
-        out_entry["cached_shape"] = list(processed["image"].shape)
-        if "label" in processed:
-            lbl_path = sharded_path(cache_dir, cache_key, "_lbl.npy")
-            out_entry["cached_label"] = save_npy_atomic(lbl_path, processed["label"])
-        if "fg_indices" in processed:
-            fg_path = sharded_path(cache_dir, cache_key, "_fg.npy")
-            out_entry["cached_fg_indices"] = save_npy_atomic(fg_path, processed["fg_indices"])
-        if "bg_indices" in processed:
-            bg_path = sharded_path(cache_dir, cache_key, "_bg.npy")
-            out_entry["cached_bg_indices"] = save_npy_atomic(bg_path, processed["bg_indices"])
-        return out_entry
-
-    # Drop-in MONAI mode
-    if task == "pretrain":
-        # CacheNTransDataset with CropForegroundSwapSliceDims caches a single tensor.
-        payload: Any = torch.from_numpy(processed["image"])
-    else:
-        payload = dict(item)
-        payload["image"] = torch.from_numpy(processed["image"])
-        if "label" in processed:
-            payload["label"] = torch.from_numpy(processed["label"])
-        if "fg_indices" in processed:
-            payload["fg_indices"] = processed["fg_indices"]
-        if "bg_indices" in processed:
-            payload["bg_indices"] = processed["bg_indices"]
-
-    out_entry["monai_cache_file"] = save_monai_pt_atomic(cache_dir, item, payload)
+    img_path = sharded_path(cache_dir, cache_key, "_img.npy")
+    out_entry["cached_image"] = save_npy_atomic(img_path, processed["image"])
+    out_entry["cached_shape"] = list(processed["image"].shape)
+    if "label" in processed:
+        lbl_path = sharded_path(cache_dir, cache_key, "_lbl.npy")
+        out_entry["cached_label"] = save_npy_atomic(lbl_path, processed["label"])
+    if "fg_indices" in processed:
+        fg_path = sharded_path(cache_dir, cache_key, "_fg.npy")
+        out_entry["cached_fg_indices"] = save_npy_atomic(fg_path, processed["fg_indices"])
+    if "bg_indices" in processed:
+        bg_path = sharded_path(cache_dir, cache_key, "_bg.npy")
+        out_entry["cached_bg_indices"] = save_npy_atomic(bg_path, processed["bg_indices"])
     return out_entry
 
 
@@ -880,7 +921,6 @@ def _build_task_specs(
                 if pt_path.exists():
                     entry = dict(item)
                     entry["_orig_index"] = idx
-                    entry["monai_cache_file"] = str(pt_path)
                     cached_entries.append(entry)
                     continue
 
@@ -953,6 +993,10 @@ def _cpu_end_to_end_worker(
     seed: int,
 ) -> Tuple[int, Dict[str, Any]]:
     """Run read -> preprocess -> atomic write inside a CPU worker to avoid IPC copies."""
+    if mode == "monai":
+        write_monai_cache_file(Path(cache_dir_str), spec["item"], spec["single_frame_seed"])
+        # the datalist entry as it is: with an added key it would no longer hash to its cache file
+        return spec["index"], dict(spec["item"])
     loaded = _read_sample_worker(spec)
     out_dtype = torch.float16 if out_dtype_name == "float16" else torch.float32
     processed = _process_loaded_sample(
@@ -967,7 +1011,7 @@ def _cpu_end_to_end_worker(
         min_int=min_int,
         seed=seed,
     )
-    entry = _write_outputs(mode, task, Path(cache_dir_str), loaded["cache_key"], loaded["item"], processed)
+    entry = _write_outputs(Path(cache_dir_str), loaded["cache_key"], loaded["item"], processed)
     return spec["index"], entry
 
 
@@ -1133,9 +1177,7 @@ def precache_items(
                     seed=seed,
                 )
 
-                wf = writer_pool.submit(
-                    _write_outputs, mode, task, cache_dir, loaded["cache_key"], loaded["item"], processed
-                )
+                wf = writer_pool.submit(_write_outputs, cache_dir, loaded["cache_key"], loaded["item"], processed)
                 write_futures.append((idx, wf))
                 processed_count += 1
 
@@ -1180,15 +1222,16 @@ def get_args_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=["fast-npy", "monai"],
-        default="fast-npy",
-        help="'fast-npy' writes sharded FP16 .npy + manifest; 'monai' writes drop-in MONAI <hash>.pt files.",
+        choices=["monai", "fast-npy"],
+        default="monai",
+        help="'monai' writes the <hash>.pt files of MONAI's own pretraining cache, computed by MONAI's transforms; "
+        "'fast-npy' writes sharded .npy + manifest with the pipeline of this tool.",
     )
     parser.add_argument(
         "--device",
         type=str,
         default="auto",
-        help="Compute device for 3D transforms: 'auto', 'cuda', 'cuda:0', 'all', or 'cpu'.",
+        help="Compute device for the 3D transforms of --mode fast-npy: 'auto', 'cuda', 'cuda:0', 'all', or 'cpu'.",
     )
     parser.add_argument(
         "--executor",
@@ -1196,7 +1239,12 @@ def get_args_parser() -> argparse.ArgumentParser:
         default="threads",
         help="Parallelism backend for CPU stages ('threads' avoids IPC array copies and worker startup).",
     )
-    parser.add_argument("--dtype", choices=["float16", "float32"], default="float16", help="Cached image dtype.")
+    parser.add_argument(
+        "--dtype",
+        choices=["float16", "float32"],
+        default="float32",
+        help="Cached image dtype; float16 needs --mode fast-npy.",
+    )
     parser.add_argument("--num-readers", type=int, default=min(16, os.cpu_count() or 4))
     parser.add_argument("--num-writers", type=int, default=4)
     parser.add_argument("--queue-size", type=int, default=None)
@@ -1211,13 +1259,19 @@ def get_args_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    args = get_args_parser().parse_args(argv)
+    parser = get_args_parser()
+    args = parser.parse_args(argv)
+    # MONAI's cache holds float32. For fine-tuning it holds the output of each split's own transforms (labels
+    # mapped, validation volumes fully preprocessed), which the fine-tuning scripts write on first use.
+    if args.mode == "monai" and (args.task != "pretrain" or args.dtype != "float32"):
+        parser.error("--mode monai only writes the float32 cache of pretraining: add --mode fast-npy for the rest")
 
     cache_dir = Path(args.cache_dir).resolve()
     cache_dir.mkdir(parents=True, exist_ok=True)
     output_datalist = Path(args.output_datalist) if args.output_datalist else cache_dir / "precached_datalist.json"
 
-    devices = _resolve_devices(args.device)
+    # MONAI's transforms run on the CPU, so --mode monai takes the CPU workers whatever --device says
+    devices = _resolve_devices("cpu" if args.mode == "monai" else args.device)
     out_dtype = torch.float16 if args.dtype == "float16" else torch.float32
     queue_size = args.queue_size or max(8, args.num_readers * 2)
 

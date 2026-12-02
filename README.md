@@ -110,9 +110,9 @@ This also applies when the cache is built during training instead of beforehand.
 Decompression is faster with the optional `isal` package installed.
 
 `tools/precache_3d.py` is a second way to prepare data ahead of training.
-It also covers the segmentation and classification datasets (`--task`), can run its transforms on a GPU (`--device`), and by default stores the volumes as float16 `.npy` files with a manifest, `precached_datalist.json`, that is given to training as `train.dataset_path`.
-Those files are half the size of the float32 cache; their values are rounded to float16.
-With `--mode monai --dtype float32` it writes float32 cache files under the names MONAI uses instead.
+By default (`--mode monai`) it writes the same cache files for pretraining, computed with the original chain of MONAI transforms; `dinov2/data/precache3d.py` above builds those files faster.
+With `--mode fast-npy` it stores the volumes as `.npy` files with a manifest, `precached_datalist.json`, that is given to training as `train.dataset_path`.
+That mode also covers the segmentation and classification datasets (`--task`) and can run its transforms on a GPU (`--device`); its values are close to those of the MONAI transforms but not bit-identical, and with `--dtype float16` the files are half as large.
 
 ### High Resolution Adaptation
 

@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
+import pickletools
 import random
 import sys
+from typing import Optional
+import zipfile
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
@@ -15,16 +19,22 @@ import nibabel as nib
 import numpy as np
 import pytest
 import torch
-from monai.data import CacheNTransDataset
+from monai.data import CacheNTransDataset, MetaTensor
 from monai.transforms import Compose, Lambdad, LoadImaged, ScaleIntensityRangePercentilesd
 
-from dinov2.data.augmentations import CropForegroundSwapSliceDims
+from dinov2.configs import dinov2_default_config_3d
+from dinov2.data.augmentations import CropForegroundSwapSliceDims, DataAugmentationDINO3d
+from dinov2.data.collate import collate_crops_only, collate_data_and_cast
 from dinov2.data.fast_cache import (
     FastNpyDictDataset,
     FastNpyPretrainDataset,
     _extract_post_transforms,
     is_precached_datalist,
 )
+from dinov2.data.gpu_augmentations import CPUCropOnlyDINO3d, GPUDataAugmentationDINO3d, generate_masks_gpu
+from dinov2.data.loaders import make_dataset_3d
+from dinov2.data.masking import MaskingGenerator3d
+import tools.precache_3d as precache_3d
 from tools.precache_3d import (
     exact_dual_quantiles,
     exact_histogram_quantile,
@@ -328,3 +338,307 @@ def test_precache_multiprocess_cpu_workers(tmp_path: Path):
     assert len(ds) == 4
     for i in range(4):
         assert ds[i].shape == (1, 24, 24, 20)
+
+
+def _write_pretrain_volumes(tmp_path: Path) -> list:
+    """Three small volumes with a background border: in-plane axes first, in-plane axes last, and a 4D series."""
+    rng = np.random.default_rng(5)
+    items = []
+    for name, shape, spacing, dtype in (
+        ("ct.nii.gz", (32, 36, 20), (0.8, 0.8, 2.5), np.int16),
+        ("mr.nii.gz", (20, 34, 36), (2.5, 0.8, 0.8), np.float32),
+        ("series.nii", (30, 32, 18, 3), (1.0, 1.0, 2.0), np.int16),
+    ):
+        vol = (300 * np.abs(rng.standard_normal(shape))).astype(dtype)
+        vol[:3] = 0  # background, so that the foreground crop removes something
+        vol[:, :, -2:] = 0
+        nib.save(nib.Nifti1Image(vol, np.diag(spacing + (1.0,))), tmp_path / name)
+        items.append({"image": str(tmp_path / name), "shape": list(shape), "spacing": list(spacing)})
+    return items
+
+
+def _write_datalist(tmp_path: Path) -> tuple:
+    items = _write_pretrain_volumes(tmp_path)
+    datalist_path = tmp_path / "pretrain.json"
+    datalist_path.write_text(json.dumps(items))
+    return items, datalist_path
+
+
+def _stock_cache_entries(items: list, cache_dir: Path, seed: int) -> dict:
+    """Let stock MONAI fill a cache directory for ``items`` and return its entries by file name."""
+    transform = _stock_monai_pretrain_transform()
+    ref_ds = CacheNTransDataset(
+        items, transform=transform, cache_n_trans=len(transform.transforms), cache_dir=str(cache_dir)
+    )
+    for index in range(len(items)):
+        random.seed(seed + index)  # the tool draws the frame of a 4D volume from the same per-entry seed
+        ref_ds[index]
+    return {p.name: torch.load(p) for p in cache_dir.glob("*.pt")}
+
+
+def _same_metadata(a, b) -> bool:
+    """Compare MetaTensor metadata: nested dicts and lists of arrays, tensors, numbers (NaN included) and strings."""
+    if isinstance(a, dict):
+        return isinstance(b, dict) and a.keys() == b.keys() and all(_same_metadata(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)):
+        return type(a) is type(b) and len(a) == len(b) and all(_same_metadata(x, y) for x, y in zip(a, b))
+    if isinstance(a, (np.ndarray, torch.Tensor)):
+        same_kind = type(a) is type(b) and a.dtype == b.dtype
+        return same_kind and np.array_equal(np.asarray(a), np.asarray(b), equal_nan=True)
+    if isinstance(a, float) and math.isnan(a):
+        return isinstance(b, float) and math.isnan(b)
+    return type(a) is type(b) and a == b
+
+
+def _cached_transform_must_not_run(_):
+    raise AssertionError("a cached transform ran: the prebuilt cache was missed")
+
+
+needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+
+
+class _ReportsCuda(torch.Tensor):
+    """A CPU tensor that reports a CUDA device, so that the tool takes the branches it has for GPU tensors."""
+
+    @property
+    def device(self):
+        return torch.device("cuda")
+
+
+def test_crop_foreground_of_gpu_tensors_on_the_pinned_pytorch():
+    volume = torch.full((2, 12, 14, 10), -1.0)
+    volume[0, 3:9, 2:11, 4:7] = 0.5
+    volume[1, 5:10, 2:6, 3:8] = 0.25  # the foreground of all channels: [3:10, 2:11, 3:8]
+    label = torch.arange(volume[:1].numel(), dtype=torch.float32).reshape(1, 12, 14, 10)
+    for img in (volume, volume[:1]):
+        expected, (expected_label,) = gpu_crop_foreground(img, min_int=-1.0, extra_tensors=[label])
+        cropped, (cropped_label,) = gpu_crop_foreground(
+            img.as_subclass(_ReportsCuda), min_int=-1.0, extra_tensors=[label.as_subclass(_ReportsCuda)]
+        )
+        assert cropped.shape == expected.shape == ((2, 7, 9, 5) if img is volume else (1, 6, 9, 3))
+        assert torch.equal(cropped, expected) and torch.equal(cropped_label, expected_label)
+
+    background = torch.full((1, 4, 5, 6), -1.0)
+    assert gpu_crop_foreground(background.as_subclass(_ReportsCuda), min_int=-1.0)[0].shape == background.shape
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--num-readers", "1"],
+        ["--num-readers", "2"],
+        ["--num-readers", "2", "--executor", "processes"],
+        ["--num-readers", "1", "--device", "cuda"],  # MONAI's transforms run on the CPU whatever the device
+    ],
+    ids=["inline", "threads", "processes", "device-ignored"],
+)
+def test_default_mode_writes_what_stock_monai_caches(tmp_path: Path, options: list):
+    items, datalist_path = _write_datalist(tmp_path)
+    cache_dir = tmp_path / "cache"
+    argv = ["--datalist", str(datalist_path), "--cache-dir", str(cache_dir), "--seed", "3"] + options
+    assert precache_main(argv) == 0
+
+    expected = _stock_cache_entries(items, tmp_path / "stock", seed=3)
+    assert len(expected) == len(items)
+    # MONAI's files and the manifest, nothing else: no .npy files, nothing left of the staging
+    assert sorted(p.name for p in cache_dir.iterdir()) == sorted([*expected, "precached_datalist.json"])
+    written = {name: torch.load(cache_dir / name) for name in expected}
+    for name, entry in written.items():
+        assert type(entry) is MetaTensor and entry.dtype == torch.float32
+        assert torch.equal(entry.as_tensor(), expected[name].as_tensor())
+        assert _same_metadata(entry.meta, expected[name].meta)
+        assert _same_metadata(entry.applied_operations, expected[name].applied_operations)
+        assert (cache_dir / name).read_bytes() == (tmp_path / "stock" / name).read_bytes()
+
+    # the dataset of training returns the entries as they are stored
+    dataset = make_dataset_3d(
+        dataset_path=str(datalist_path),
+        cache_path=str(cache_dir),
+        data_min_axis_size=0,
+        transform=Compose([_cached_transform_must_not_run] * 5),
+        cache_n_trans=5,
+    )
+    for index, item in enumerate(items):
+        entry = written[f"{precache_3d.monai_cache_key(item)}.pt"]
+        volume = dataset[index]
+        assert type(volume) is MetaTensor and torch.equal(volume.as_tensor(), entry.as_tensor())
+        assert _same_metadata(volume.meta, entry.meta)
+
+    # the manifest is the datalist itself: training hits the cache with either file
+    assert json.loads((cache_dir / "precached_datalist.json").read_text()) == items
+
+    # a second run finds the entries and leaves them alone
+    stamps = {p.name: p.stat().st_mtime_ns for p in cache_dir.glob("*.pt")}
+    assert precache_main(argv) == 0
+    assert {p.name: p.stat().st_mtime_ns for p in cache_dir.glob("*.pt")} == stamps
+
+
+def test_repeated_datalist_entries_share_one_cache_file(tmp_path: Path):
+    items = _write_pretrain_volumes(tmp_path)[:1] * 2
+    datalist_path = tmp_path / "pretrain.json"
+    datalist_path.write_text(json.dumps(items))
+    cache_dir = tmp_path / "cache"
+    # both entries are computed, by two workers that publish the same file name
+    assert precache_main(["--datalist", str(datalist_path), "--cache-dir", str(cache_dir), "--num-readers", "2"]) == 0
+
+    (name,) = _stock_cache_entries(items[:1], tmp_path / "stock", seed=0)
+    assert sorted(p.name for p in cache_dir.iterdir()) == sorted([name, "precached_datalist.json"])
+    assert (cache_dir / name).read_bytes() == (tmp_path / "stock" / name).read_bytes()
+    assert json.loads((cache_dir / "precached_datalist.json").read_text()) == items
+
+
+def test_monai_cache_files_need_only_monai_to_load(tmp_path: Path):
+    _, datalist_path = _write_datalist(tmp_path)
+    cache_dir = tmp_path / "cache"
+    assert precache_main(["--datalist", str(datalist_path), "--cache-dir", str(cache_dir), "--num-readers", "1"]) == 0
+
+    pt_files = sorted(cache_dir.glob("*.pt"))
+    assert len(pt_files) == 3
+    for pt_file in pt_files:
+        with zipfile.ZipFile(pt_file) as archive:
+            pickled = archive.read(next(name for name in archive.namelist() if name.endswith("data.pkl")))
+        # the packages of every class and function that unpickling the file imports ("module name" pairs)
+        modules = {arg.split(".")[0].split()[0] for op, arg, _ in pickletools.genops(pickled) if op.name == "GLOBAL"}
+        assert {"monai", "torch"} <= modules <= {"monai", "torch", "numpy", "collections", "_codecs"}
+
+
+def test_fp16_npy_storage_is_opt_in(tmp_path: Path):
+    _, datalist_path = _write_datalist(tmp_path)
+    base = ["--datalist", str(datalist_path), "--device", "cpu", "--num-readers", "1"]
+
+    # MONAI cache files hold float32, and the tool writes those of pretraining only
+    for rejected in (["--dtype", "float16"], ["--task", "segmentation", "--dataset-name", "BTCV"]):
+        with pytest.raises(SystemExit):
+            precache_main(base + ["--cache-dir", str(tmp_path / "rejected")] + rejected)
+    assert not (tmp_path / "rejected").exists()
+
+    for extra, dtype in (([], np.float32), (["--dtype", "float16"], np.float16)):
+        cache_dir = tmp_path / f"npy_{np.dtype(dtype).name}"
+        assert precache_main(base + ["--cache-dir", str(cache_dir), "--mode", "fast-npy"] + extra) == 0
+        manifest = json.loads((cache_dir / "precached_datalist.json").read_text())
+        assert is_precached_datalist(manifest) and not list(cache_dir.glob("*.pt"))
+        assert all(np.load(entry["cached_image"]).dtype == dtype for entry in manifest)
+
+    # a pipeline shorter than the cached prefix it is said to have is refused, as CacheNTransDataset refuses it
+    with pytest.raises(ValueError, match="cannot skip 5 cached transforms"):
+        FastNpyPretrainDataset(manifest, transform=Compose([_cached_transform_must_not_run] * 2), skip_n_transforms=5)
+
+
+@pytest.mark.parametrize("on_cuda", [False, pytest.param(True, marks=needs_cuda)], ids=["reported-cuda", "cuda"])
+def test_fast_npy_through_the_gpu_path(tmp_path: Path, monkeypatch, on_cuda: bool):
+    if not on_cuda:
+        # the reader and writer pools of the GPU path and its branches for GPU tensors, without a GPU
+        to_device, cpu = precache_3d._to_gpu_float32, torch.device("cpu")
+        monkeypatch.setattr(
+            precache_3d,
+            "_to_gpu_float32",
+            lambda arr, slope, inter, device: to_device(arr, slope, inter, cpu).as_subclass(_ReportsCuda),
+        )
+    items, datalist_path = _write_datalist(tmp_path)
+    manifests = {}
+    for device in ("cpu", "cuda"):
+        cache_dir = tmp_path / device
+        argv = ["--datalist", str(datalist_path), "--cache-dir", str(cache_dir), "--mode", "fast-npy"]
+        assert precache_main(argv + ["--device", device, "--num-readers", "2", "--seed", "3"]) == 0
+        manifests[device] = json.loads((cache_dir / "precached_datalist.json").read_text())
+
+    assert [entry["image"] for entry in manifests["cuda"]] == [item["image"] for item in items]
+    by_cpu_path = FastNpyPretrainDataset(manifests["cpu"])
+    by_gpu_path = FastNpyPretrainDataset(manifests["cuda"])
+    for index in range(len(items)):
+        assert by_gpu_path[index].dtype == torch.float32 and by_gpu_path[index].shape == by_cpu_path[index].shape
+        assert (by_gpu_path[index] - by_cpu_path[index]).abs().max().item() < 1e-5
+
+
+GLOBAL_SIZE, LOCAL_SIZE, PATCH_SIZE = 32, 16, 8
+N_TOKENS = (GLOBAL_SIZE // PATCH_SIZE) ** 3
+
+
+def _assert_valid_ibot_masks(batch: dict, n_global_crops: int) -> None:
+    cfg = dinov2_default_config_3d
+    masks = batch["collated_masks"]
+    assert masks.dtype == torch.bool and masks.shape == (n_global_crops, N_TOKENS)
+    per_crop = masks.sum(-1)
+    masked = per_crop[per_crop > 0]
+    assert len(masked) == int(n_global_crops * cfg.ibot.mask_sample_probability)
+    low, high = cfg.ibot.mask_ratio_min_max
+    assert int(N_TOKENS * low) <= masked.min() and masked.max() <= int(N_TOKENS * high)
+    assert torch.equal(batch["mask_indices_list"], masks.flatten().nonzero().flatten())
+    assert batch["n_masked_patches"].item() == per_crop.sum().item() == batch["masks_weight"].numel()
+    # the weights of every masked crop sum to one
+    assert math.isclose(batch["masks_weight"].sum().item(), len(masked), rel_tol=1e-4)
+    assert batch["upperbound"] >= per_crop.sum().item()
+
+
+@pytest.mark.parametrize(
+    "gpu_augmentations",
+    [None, "cpu", pytest.param("cuda", marks=needs_cuda)],
+    ids=["cpu-aug", "gpu-aug-on-cpu", "gpu-aug-on-cuda"],
+)
+@pytest.mark.parametrize("n_cached", [5, 1], ids=["five-cached", "one-cached"])
+@pytest.mark.parametrize("mode", ["monai", "fast-npy"])
+def test_cache_hit_gives_two_global_eight_local_crops_and_ibot_masks(
+    tmp_path: Path, mode: str, n_cached: int, gpu_augmentations: Optional[str]
+):
+    """``gpu_augmentations`` is the device of the GPU augmentation path, None for the augmentation in the workers."""
+    items, datalist_path = _write_datalist(tmp_path)
+    cache_dir = tmp_path / "cache"
+    manifest_path = tmp_path / "manifest.json"
+    argv = ["--datalist", str(datalist_path), "--cache-dir", str(cache_dir), "--output-datalist", str(manifest_path)]
+    assert precache_main(argv + ["--mode", mode, "--device", "cpu", "--num-readers", "1"]) == 0
+
+    cfg = dinov2_default_config_3d
+    assert cfg.crops.local_crops_number == 8
+    augmentation = (CPUCropOnlyDINO3d if gpu_augmentations else DataAugmentationDINO3d)(
+        cfg.crops.global_crops_in_slice_scale,
+        cfg.crops.global_crops_cross_slice_scale,
+        cfg.crops.local_crops_in_slice_scale,
+        cfg.crops.local_crops_cross_slice_scale,
+        cfg.crops.local_crops_number,
+        global_crops_size=GLOBAL_SIZE,
+        local_crops_size=LOCAL_SIZE,
+    )
+    # the cached prefix of the pipeline, whatever its length, is what the cache replaces
+    dataset = make_dataset_3d(
+        dataset_path=str(manifest_path if mode == "fast-npy" else datalist_path),
+        cache_path=str(cache_dir),
+        data_min_axis_size=0,
+        transform=Compose([_cached_transform_must_not_run] * n_cached + [augmentation]),
+        cache_n_trans=n_cached,
+    )
+    assert len(dataset) == len(items)
+    samples = [dataset[index] for index in range(len(dataset))]
+    for crops, target in samples:
+        assert target is None
+        assert [tuple(c.shape) for c in crops["global_crops"]] == [(1, GLOBAL_SIZE, GLOBAL_SIZE, GLOBAL_SIZE)] * 2
+        assert [tuple(c.shape) for c in crops["local_crops"]] == [(1, LOCAL_SIZE, LOCAL_SIZE, LOCAL_SIZE)] * 8
+
+    if gpu_augmentations:
+        device = torch.device(gpu_augmentations)
+        batch = collate_crops_only(samples, dtype=torch.half)
+        global_crops, local_crops = GPUDataAugmentationDINO3d()(
+            batch["collated_global_crops"].to(device), batch["collated_local_crops"].to(device)
+        )
+        batch = generate_masks_gpu(
+            batch_size=global_crops.shape[0],
+            n_tokens=N_TOKENS,
+            mask_ratio_tuple=tuple(cfg.ibot.mask_ratio_min_max),
+            mask_probability=cfg.ibot.mask_sample_probability,
+            device=device,
+        )
+    else:
+        batch = collate_data_and_cast(
+            samples,
+            mask_ratio_tuple=cfg.ibot.mask_ratio_min_max,
+            mask_probability=cfg.ibot.mask_sample_probability,
+            dtype=torch.half,
+            n_tokens=N_TOKENS,
+            mask_generator=MaskingGenerator3d(input_size=(GLOBAL_SIZE // PATCH_SIZE,) * 3),
+        )
+        global_crops, local_crops = batch["collated_global_crops"], batch["collated_local_crops"]
+
+    assert global_crops.shape == (2 * len(items), 1, GLOBAL_SIZE, GLOBAL_SIZE, GLOBAL_SIZE)
+    assert local_crops.shape == (8 * len(items), 1, LOCAL_SIZE, LOCAL_SIZE, LOCAL_SIZE)
+    assert global_crops.dtype == local_crops.dtype == torch.half
+    assert torch.isfinite(global_crops).all() and torch.isfinite(local_crops).all()
+    _assert_valid_ibot_masks(batch, n_global_crops=2 * len(items))
