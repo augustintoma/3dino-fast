@@ -100,32 +100,55 @@ def add_seg_args(parser):
     return parser
 
 
+def make_mixed_precision(autocast_dtype):
+    """Autocast factory and gradient scaler for the configured dtype (see get_autocast_dtype).
+
+    Autocast is on for FP16 and BF16 and off for FP32. Only FP16 gets a gradient scaler: BF16 has the exponent
+    range of FP32, so its gradients do not underflow.
+    """
+    autocast_ctx = partial(torch.cuda.amp.autocast, enabled=autocast_dtype != torch.float, dtype=autocast_dtype)
+    scaler = torch.cuda.amp.GradScaler() if autocast_dtype == torch.half else None
+    return autocast_ctx, scaler
+
+
+def forward_fp32(model, x, autocast_ctx=None):
+    """Forward pass under the configured autocast; the logits are returned in FP32 for the losses and metrics."""
+    if autocast_ctx is None:
+        return model(x).float()
+    with autocast_ctx():
+        logits = model(x)
+    return logits.float()
+
+
 def train_iter(model, batch, optimizer, scheduler, loss_function, scaler, autocast_ctx=None):
     x = batch["image"].cuda(non_blocking=True)
     y = batch["label"].cuda(non_blocking=True)
     optimizer.zero_grad(set_to_none=True)
-    if autocast_ctx is not None:
-        with autocast_ctx():
-            logits = model(x)
-    else:
-        logits = model(x)
+    logits = forward_fp32(model, x, autocast_ctx)
     # Compute Dice/CE loss in FP32 for numerical stability while keeping forward/backward in AMP
-    loss = loss_function(logits.float(), y)
-    scaler.scale(loss).backward()
-    scaler.step(optimizer)
-    scaler.update()
-    scheduler.step()
+    loss = loss_function(logits, y)
+    if scaler is None:
+        loss.backward()
+        optimizer.step()
+        scheduler.step()
+    else:
+        scaler.scale(loss).backward()
+        scale = scaler.get_scale()
+        scaler.step(optimizer)
+        scaler.update()
+        # scaler.step() skips optimizer.step() when a gradient is inf/NaN, and update() then lowers the scale:
+        # a skipped update must not use up a step of the learning-rate schedule
+        if scaler.get_scale() >= scale:
+            scheduler.step()
     return loss.item()
 
 
 def val_iter(model, batch, metric, image_size, batch_size, overlap=0.5, autocast_ctx=None):
     x = batch["image"].cuda(non_blocking=True)
     y = batch["label"].cuda(non_blocking=True)
-    if autocast_ctx is not None:
-        with autocast_ctx():
-            logits = sliding_window_inference(x, image_size, batch_size, model, overlap=overlap)
-    else:
-        logits = sliding_window_inference(x, image_size, batch_size, model, overlap=overlap)
+    # Each window is predicted under autocast and returned in FP32, so that the windows are blended in FP32
+    predictor = partial(forward_fp32, model, autocast_ctx=autocast_ctx)
+    logits = sliding_window_inference(x, image_size, batch_size, predictor, overlap=overlap)
 
     iter_metric = metric(logits.float(), y)
     return iter_metric
@@ -195,8 +218,7 @@ def do_finetune(feature_model, autocast_dtype, args):
     # get model
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
-    autocast_ctx = partial(torch.cuda.amp.autocast, enabled=True, dtype=autocast_dtype)
-    scaler = torch.cuda.amp.GradScaler()
+    autocast_ctx, scaler = make_mixed_precision(autocast_dtype)
     if args.segmentation_head == 'UNETR':
         seg_model = UNETRHead(feature_model, input_channels, args.image_size, num_classes, autocast_ctx)
     elif args.segmentation_head == 'Linear':

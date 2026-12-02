@@ -21,6 +21,14 @@ from .adapter_modules import (
 )
 
 
+def upsample_trilinear(x, scale_factor):
+    # Trilinear upsampling has no BF16 kernel on CUDA in PyTorch 2.0: BF16 goes through FP32.
+    # FP16 keeps its own kernel: an FP32 copy of the largest feature map would double its memory.
+    if x.dtype == torch.bfloat16:
+        return F.interpolate(x.float(), scale_factor=scale_factor, mode='trilinear', align_corners=False).to(x.dtype)
+    return F.interpolate(x, scale_factor=scale_factor, mode='trilinear', align_corners=False)
+
+
 class ViTAdapter(nn.Module):
     def __init__(self, vit_model, input_channels, pretrain_size=112, conv_inplane=32, n_points=4,
                  deform_num_heads=8, init_values=1e-6, with_cffn=True,
@@ -174,9 +182,9 @@ class ViTAdapter(nn.Module):
             x3 = self.channel_merge3(x3.view(bs, self.input_channels * dim, H, W, D))
             x4 = self.channel_merge4(x4.view(bs, self.input_channels * dim, H, W, D))
 
-            x1 = F.interpolate(x1, scale_factor=8, mode='trilinear', align_corners=False)
-            x2 = F.interpolate(x2, scale_factor=4, mode='trilinear', align_corners=False)
-            x3 = F.interpolate(x3, scale_factor=2, mode='trilinear', align_corners=False)
+            x1 = upsample_trilinear(x1, scale_factor=8)
+            x2 = upsample_trilinear(x2, scale_factor=4)
+            x3 = upsample_trilinear(x3, scale_factor=2)
             c1, c2, c3, c4 = c1 + x1, c2 + x2, c3 + x3, c4 + x4
 
         # Final Norm

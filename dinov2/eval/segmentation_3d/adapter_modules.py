@@ -73,12 +73,13 @@ def _get_host_spatial_shapes(spatial_shapes):
 
 def ms_deform_attn_core_pytorch(value, value_spatial_shapes, sampling_locations, attention_weights, host_shapes=None):
     # Pure-PyTorch 3D deformable attention fallback (with zero CUDA-CPU syncs
-    # when host_shapes is cached, and AMP-safe dtype matching for grid_sample).
+    # when host_shapes is cached, and grid_sample in FP32 whatever the AMP dtype).
     N_, S_, M_, C_ = value.shape
     _, Lq_, M_, L_, P_, _ = sampling_locations.shape
     shapes = host_shapes if host_shapes is not None else _get_host_spatial_shapes(value_spatial_shapes)
     value_list = value.split([H_ * W_ * D_ for H_, W_, D_ in shapes], dim=1)
-    sampling_grids = (2 * sampling_locations - 1).to(dtype=value.dtype)
+    # 3D grid_sample has no BF16 kernel on CUDA in PyTorch 2.0, so both of its operands are FP32
+    sampling_grids = (2 * sampling_locations - 1).float()
     sampling_value_list = []
     for lid_, (H_, W_, D_) in enumerate(shapes):
         # N_, H_*W_*D_, M_, C_ -> N_, H_*W_*D_, M_*C_ -> N_, M_*C_, H_*W_*D_ -> N_*M_, C_, H_, W_, D_
@@ -86,9 +87,9 @@ def ms_deform_attn_core_pytorch(value, value_spatial_shapes, sampling_locations,
         # N_, Lq_, M_, P_, 3 -> N_, M_, Lq_, P_, 3 -> N_*M_, Lq_, P_, 3
         sampling_grid_l_ = sampling_grids[:, :, :, lid_].transpose(1, 2).flatten(0, 1)
         # N_*M_, C_, Lq_, P_
-        sampling_value_l_ = F.grid_sample(value_l_, sampling_grid_l_.unsqueeze(3), mode='bilinear',
+        sampling_value_l_ = F.grid_sample(value_l_.float(), sampling_grid_l_.unsqueeze(3), mode='bilinear',
                                           padding_mode='zeros', align_corners=False).squeeze(4)
-        sampling_value_list.append(sampling_value_l_)
+        sampling_value_list.append(sampling_value_l_.to(dtype=value.dtype))
     # (N_, Lq_, M_, L_, P_) -> (N_, M_, Lq_, L_, P_) -> (N_, M_, 1, Lq_, L_*P_)
     attention_weights = attention_weights.to(dtype=value.dtype).transpose(1, 2).reshape(N_ * M_, 1, Lq_, L_ * P_)
     output = (torch.stack(sampling_value_list, dim=-2).flatten(-2) *

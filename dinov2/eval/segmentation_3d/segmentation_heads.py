@@ -220,7 +220,8 @@ class LinearDecoderHead(nn.Module):
             cat_feats = torch.cat(features, dim=1)
             cat_feats = self.bn(cat_feats)
             logits = self.conv_seg(cat_feats)
-            return self.resize(logits)
+            # Trilinear upsampling has no BF16 kernel on CUDA in PyTorch 2.0, and the losses want FP32 logits anyway
+            return self.resize(logits.float())
 
 
 class ViTAdapterUNETRHead(nn.Module):
