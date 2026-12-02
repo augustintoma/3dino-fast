@@ -61,3 +61,49 @@ def test_allocation_without_task_uses_local_mode(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     env = distributed._TorchDistributedEnvironment()
     assert (env.rank, env.world_size) == (0, 1)
+
+
+# what Slurm sets for the batch script itself: it has a task number, and the task count of the allocation
+BATCH_SCRIPT = {"JOB_ID": "841", "PROCID": "0", "LOCALID": "0", "NODEID": "0", "JOB_NODELIST": "gpu01"}
+
+
+@pytest.mark.parametrize(
+    "variables",
+    [
+        BATCH_SCRIPT,  # sbatch --gres=gpu:1, no --ntasks
+        {**BATCH_SCRIPT, "NTASKS": "8", "TASKS_PER_NODE": "8"},  # sbatch --ntasks=8, cores asked for as tasks
+        {**BATCH_SCRIPT, "NTASKS": "8", "JOB_NODELIST": "gpu[01-02]", "TASKS_PER_NODE": "4(x2)"},
+        {**BATCH_SCRIPT, "STEP_ID": "0", "STEP_NUM_TASKS": "1", "STEP_NODELIST": "gpu01"},  # srun -n1 python ...
+        # python typed into the shell of srun -n4 --pty bash
+        {**BATCH_SCRIPT, "STEP_ID": "0", "STEP_NUM_TASKS": "4", "STEP_NODELIST": "gpu01", "PTY_PORT": "40123"},
+    ],
+)
+def test_a_single_process_inside_a_slurm_job_is_not_a_task_of_a_group(monkeypatch, variables):
+    for key, value in variables.items():
+        monkeypatch.setenv("SLURM_" + key, value)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    env = distributed._TorchDistributedEnvironment()
+    assert (env.rank, env.world_size, env.local_rank, env.local_world_size) == (0, 1, 0, 1)
+    assert env.master_addr == "127.0.0.1" and not env.slurm_task
+
+
+def test_two_single_process_runs_of_one_job_do_not_share_a_port(monkeypatch):
+    for key, value in {**BATCH_SCRIPT, "STEP_NUM_TASKS": "1"}.items():
+        monkeypatch.setenv("SLURM_" + key, value)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    ports = iter([40001, 40002])
+    monkeypatch.setattr(distributed, "_get_available_port", lambda: next(ports))
+    first, second = distributed._TorchDistributedEnvironment(), distributed._TorchDistributedEnvironment()
+    assert (first.master_port, second.master_port) == (40001, 40002)
+
+
+def test_tasks_of_a_step_agree_on_a_port_and_steps_of_a_job_differ(monkeypatch):
+    slurm_step(monkeypatch)
+
+    def port(step, task):
+        monkeypatch.setenv("SLURM_STEP_ID", step)
+        monkeypatch.setenv("SLURM_PROCID", task)
+        return distributed._TorchDistributedEnvironment().master_port
+
+    assert port("0", "12") == port("0", "13")
+    assert port("0", "13") != port("1", "13")

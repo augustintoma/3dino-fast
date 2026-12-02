@@ -122,6 +122,22 @@ def _collect_env_vars() -> Dict[str, str]:
     return {env_var: os.environ[env_var] for env_var in _TORCH_DISTRIBUTED_ENV_VARS if env_var in os.environ}
 
 
+def _is_slurm_task() -> bool:
+    """
+    Whether srun started this process as one of several tasks of a step (srun -n 4 python train3d.py).
+
+    Only then are there other processes to form a group with. A python that a batch script starts directly also
+    has SLURM_PROCID, and the SLURM_NTASKS of the allocation, but it is alone: srun sets SLURM_STEP_NUM_TASKS
+    for the tasks of a step, and the batch script is not one. A python typed into the shell of an interactive
+    step (srun --pty bash) is alone too, whatever the number of tasks of that step.
+    """
+    if "SLURM_JOB_ID" not in os.environ or "SLURM_PROCID" not in os.environ:
+        return False
+    if "SLURM_PTY_PORT" in os.environ:
+        return False
+    return int(os.environ.get("SLURM_STEP_NUM_TASKS", 1)) > 1
+
+
 def _first_slurm_node(node_list: str) -> str:
     # rack[01-02]gpu[1,3],gpu8 -> rack01gpu1
     first_in_range = re.sub(r"\[(\d+)[^\]]*\]", r"\1", node_list)
@@ -167,7 +183,7 @@ class _TorchDistributedEnvironment:
         env_vars = _collect_env_vars()
         if len(env_vars) == len(_TORCH_DISTRIBUTED_ENV_VARS):
             return self._set_from_preset_env()
-        if "SLURM_JOB_ID" in os.environ and "SLURM_PROCID" in os.environ:
+        if _is_slurm_task():
             return self._set_from_slurm_env()
         if env_vars:
             collected_env_vars = ", ".join(env_vars.keys())
@@ -182,9 +198,12 @@ class _TorchDistributedEnvironment:
         self.slurm_task = True
         nodes = os.environ.get("SLURM_STEP_NODELIST") or os.environ["SLURM_JOB_NODELIST"]
         self.master_addr = os.environ.get("MASTER_ADDR") or _first_slurm_node(nodes)
-        self.master_port = _get_master_port(seed=int(os.environ["SLURM_JOB_ID"]))
+        # the tasks of a step have to agree on the port, and two steps of one job must not share it
+        step = os.environ.get("SLURM_STEP_ID", "0")
+        seed = int(os.environ["SLURM_JOB_ID"]) * 1000 + (int(step) if step.isdigit() else 0)
+        self.master_port = _get_master_port(seed=seed)
         self.rank = int(os.environ["SLURM_PROCID"])
-        self.world_size = int(os.environ.get("SLURM_STEP_NUM_TASKS") or os.environ["SLURM_NTASKS"])
+        self.world_size = int(os.environ["SLURM_STEP_NUM_TASKS"])
         self.local_rank = int(os.environ["SLURM_LOCALID"])
         self.local_world_size = _slurm_local_size(self.world_size)
         if not (0 <= self.rank < self.world_size and 0 <= self.local_rank < self.local_world_size):
