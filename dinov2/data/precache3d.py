@@ -59,6 +59,7 @@ import threading
 import time
 import zipfile
 
+from monai.data import CacheNTransDataset
 from monai.data.utils import SUPPORTED_PICKLE_MOD
 from monai.utils import look_up_option
 import numpy as np
@@ -363,6 +364,9 @@ def build_cache(cfg, num_workers, shard_index=0, num_shards=1, log_every=30.0, s
         seed = random.SystemRandom().randrange(2**32)
 
     dataset = make_pretrain_dataset(cfg, augment=False)
+    if not isinstance(dataset, CacheNTransDataset):
+        # a manifest written by tools/precache_3d.py: its volumes are read from .npy files, not from this cache
+        raise ValueError(f"{cfg.train.dataset_path} lists volumes that are already preprocessed: nothing to build")
     # an entry that repeats an earlier entry of the datalist has the same cache file. The shards divide the
     # files, not the entries, so that no file belongs to two shards
     first_index = {}

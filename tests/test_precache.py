@@ -211,6 +211,16 @@ def test_unreadable_volume_is_reported_and_the_rest_are_cached(workspace):
     assert [f["image"] for f in json.loads(failures_file.read_text())] == [items[2]["image"]]
 
 
+def test_datalist_of_volumes_that_are_already_preprocessed_is_refused(workspace):
+    cfg, items, tmp_path = workspace
+    # what tools/precache_3d.py writes next to its .npy files: training reads those and uses no cache directory
+    _set_datalist(cfg, [{"cached_image": str(tmp_path / "ab" / "cd" / "volume_img.npy"), "shape": [40, 44, 32]}])
+    with pytest.raises(ValueError, match="already preprocessed"):
+        build_cache(cfg, num_workers=0)
+    with pytest.raises(ValueError, match="already preprocessed"):
+        build_cache(cfg, num_workers=2)
+
+
 def test_shards_cover_the_dataset_exactly_once(workspace):
     cfg, items, _ = workspace
 

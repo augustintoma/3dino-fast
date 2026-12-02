@@ -16,6 +16,7 @@ from torch.utils.data import Sampler
 from monai.data import CacheNTransDataset, PersistentDataset
 import json
 
+from .fast_cache import FastNpyDictDataset, FastNpyPretrainDataset, is_precached_datalist
 from .samplers import EpochSampler, InfiniteSampler, ShardedInfiniteSampler
 
 
@@ -58,7 +59,8 @@ def make_dataset_3d(
     Creates a 3d input dataset with the specified parameters.
 
     Args:
-        dataset_path: A path to a list of sample paths for MONAI datasets.
+        dataset_path: A path to a list of sample paths for MONAI datasets, or a
+            precached manifest emitted by ``tools/precache_3d.py``.
         cache_path: A path to a directory to cache the dataset.
         data_min_axis_size: The minimum size of the smallest axis of the data.
         transform: A transform to apply to images.
@@ -73,8 +75,14 @@ def make_dataset_3d(
         datalist = json.load(json_f)
 
     # filter overly small data
-    datalist = [x for x in datalist if min(x['shape'][:3]) > data_min_axis_size]
-    dataset = CacheNTransDataset(datalist, transform=transform, cache_n_trans=cache_n_trans, cache_dir=cache_path)
+    if datalist and 'shape' in datalist[0]:
+        datalist = [x for x in datalist if min(x['shape'][:3]) > data_min_axis_size]
+
+    if is_precached_datalist(datalist):
+        logger.info("Detected precached .npy manifest; using FastNpyPretrainDataset.")
+        dataset = FastNpyPretrainDataset(datalist, transform=transform, skip_n_transforms=cache_n_trans)
+    else:
+        dataset = CacheNTransDataset(datalist, transform=transform, cache_n_trans=cache_n_trans, cache_dir=cache_path)
 
     # Aggregated datasets do not expose (yet) these attributes, so add them.
     if not hasattr(dataset, "transform"):
@@ -146,9 +154,15 @@ def make_segmentation_dataset_3d(
         assert len(copied_datalist) == batch_size
         train_datalist = copied_datalist
 
-    train_dataset = PersistentDataset(train_datalist, transform=train_transforms, cache_dir=cache_path)
-    val_dataset = PersistentDataset(val_datalist, transform=val_transforms, cache_dir=cache_path)
-    test_dataset = PersistentDataset(test_datalist, transform=val_transforms, cache_dir=cache_path)
+    if is_precached_datalist(train_datalist):
+        logger.info("Detected precached .npy segmentation manifest; using FastNpyDictDataset.")
+        train_dataset = FastNpyDictDataset(train_datalist, transform=train_transforms)
+        val_dataset = FastNpyDictDataset(val_datalist, transform=val_transforms)
+        test_dataset = FastNpyDictDataset(test_datalist, transform=val_transforms)
+    else:
+        train_dataset = PersistentDataset(train_datalist, transform=train_transforms, cache_dir=cache_path)
+        val_dataset = PersistentDataset(val_datalist, transform=val_transforms, cache_dir=cache_path)
+        test_dataset = PersistentDataset(test_datalist, transform=val_transforms, cache_dir=cache_path)
 
     return train_dataset, val_dataset, test_dataset, input_channels, class_num
 
@@ -194,7 +208,8 @@ def make_classification_dataset_3d(
 
         for k in datalist:
             for item in datalist[k]:
-                item['image'] = item['image'].replace('.nii.gz', '_mask.nii.gz')
+                if not item['image'].endswith('_mask.nii.gz'):
+                    item['image'] = item['image'].replace('.nii.gz', '_mask.nii.gz')
 
         datalist['training'] = [x for x in datalist['training'] if 20 <= x['label'] <= 60]
         datalist['validation'] = [x for x in datalist['validation'] if 20 <= x['label'] <= 60]
@@ -213,9 +228,15 @@ def make_classification_dataset_3d(
     logger.info(f"# of val samples: {len(val_datalist):,d}")
     logger.info(f"# of test samples: {len(test_datalist):,d}")
 
-    train_dataset = PersistentDataset(train_datalist, transform=train_transforms, cache_dir=cache_path)
-    val_dataset = PersistentDataset(val_datalist, transform=val_transforms, cache_dir=cache_path)
-    test_dataset = PersistentDataset(test_datalist, transform=val_transforms, cache_dir=cache_path)
+    if is_precached_datalist(train_datalist):
+        logger.info("Detected precached .npy classification manifest; using FastNpyDictDataset.")
+        train_dataset = FastNpyDictDataset(train_datalist, transform=train_transforms)
+        val_dataset = FastNpyDictDataset(val_datalist, transform=val_transforms)
+        test_dataset = FastNpyDictDataset(test_datalist, transform=val_transforms)
+    else:
+        train_dataset = PersistentDataset(train_datalist, transform=train_transforms, cache_dir=cache_path)
+        val_dataset = PersistentDataset(val_datalist, transform=val_transforms, cache_dir=cache_path)
+        test_dataset = PersistentDataset(test_datalist, transform=val_transforms, cache_dir=cache_path)
 
     return train_dataset, val_dataset, test_dataset, class_num
 

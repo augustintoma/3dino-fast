@@ -145,8 +145,8 @@ class CropForegroundSwapSliceDims(CropForeground):
         # swap slice dims
         img = img.permute(*perm)
 
-        # crop foreground
-        return super().__call__(img, mode, lazy, **pad_kwargs)
+        # crop foreground and compact storage so cached .pt files don't retain uncropped margins
+        return super().__call__(img, mode, lazy, **pad_kwargs).contiguous()
 
 
 class DataAugmentationDINO3d(object):

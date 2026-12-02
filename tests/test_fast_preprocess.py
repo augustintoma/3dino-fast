@@ -783,7 +783,7 @@ def test_parameters_match_the_original_transforms():
     assert [type(t) for t in transform.fallback] == [type(t) for t in make_legacy_cached_preprocessing()]
 
 
-def test_cache_written_by_the_original_transforms_keeps_working_and_new_files_are_smaller(tmp_path):
+def test_cache_written_by_the_original_transforms_keeps_working_and_files_hold_only_the_crop(tmp_path):
     item = _save(tmp_path / "volume.nii.gz", _values(0).astype(np.int16))
     datalist, cache_dir = tmp_path / "datalist.json", tmp_path / "cache"
     datalist.write_text(json.dumps([item]))
@@ -814,7 +814,7 @@ def test_cache_written_by_the_original_transforms_keeps_working_and_new_files_ar
     assert torch.equal(from_old_cache.as_tensor(), recomputed)
     assert torch.equal(old_output.as_tensor(), recomputed)
 
-    # a file written now has the same name and values, and holds the crop instead of the whole volume
+    # a file written now has the same name and values
     os.remove(cache_dir / cache_file)
     from_new_cache = make_pretrain_dataset(cfg, augment=False)[0]
     assert os.listdir(cache_dir) == [cache_file]
@@ -823,6 +823,6 @@ def test_cache_written_by_the_original_transforms_keeps_working_and_new_files_ar
     _assert_same_tensor(reloaded, old_output)  # also the metadata and the applied operations
     volume_bytes, crop_bytes = int(np.prod(SHAPE)) * 4, recomputed.numel() * 4
     assert crop_bytes < volume_bytes
-    assert old_stat.st_size >= volume_bytes
-    # the file holds the crop and the metadata, not the whole volume
-    assert crop_bytes <= os.stat(cache_dir / cache_file).st_size < crop_bytes + 32768 < volume_bytes
+    # both files hold the crop and the metadata, not the whole volume
+    for size in (old_stat.st_size, os.stat(cache_dir / cache_file).st_size):
+        assert crop_bytes <= size < crop_bytes + 32768 < volume_bytes

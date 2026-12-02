@@ -82,8 +82,8 @@ class LoadScaleCropForeground3d(Transform):
 
     The result equals the output of the transforms in `fallback` applied one after the other, which must be the
     original five cached transforms built with the same parameters: the same voxel values (torch.equal), the same
-    metadata (header fields, affine) and the same record of applied operations. The only difference is that the
-    returned tensor is contiguous and owns just the crop, where the original is a view into the whole volume.
+    metadata (header fields, affine) and the same record of applied operations. Like the original result, the
+    returned tensor is contiguous and owns just the crop.
 
     Whenever an input is outside what this transform reproduces exactly, it hands the item to `fallback`
     unchanged, so such inputs behave as before: paths that do not end in .nii or .nii.gz, files that are not
