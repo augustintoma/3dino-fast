@@ -1,7 +1,7 @@
 MODEL:
   WEIGHTS: ''
 compute_precision:
-  grad_scaler: true
+  grad_scaler: true  # only used when a student module has fp16 as param_dtype or reduce_dtype
   teacher:
     backbone:
       sharding_strategy: SHARD_GRAD_OP
@@ -25,7 +25,7 @@ compute_precision:
     backbone:
       sharding_strategy: SHARD_GRAD_OP
       mixed_precision:
-        param_dtype: fp16
+        param_dtype: fp16  # fp16, bf16 or fp32; the crops are cast to this dtype
         reduce_dtype: fp16
         buffer_dtype: fp32
     dino_head:

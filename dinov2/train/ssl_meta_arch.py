@@ -69,7 +69,6 @@ class SSLMetaArch(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
-        self.fp16_scaler = ShardedGradScaler() if cfg.compute_precision.grad_scaler else None
 
         student_model_dict = dict()
         teacher_model_dict = dict()
@@ -151,6 +150,17 @@ class SSLMetaArch(nn.Module):
 
         self.student = nn.ModuleDict(student_model_dict)
         self.teacher = nn.ModuleDict(teacher_model_dict)
+
+        # A student module computes its gradients in param_dtype and reduces them across ranks in reduce_dtype.
+        # Only fp16 underflows without scaling: bf16 has the exponent range of fp32.
+        precisions = {k: cfg.compute_precision.student[k].mixed_precision for k in self.student}
+        fp16_modules = [k for k, p in precisions.items() if "fp16" in (p.param_dtype, p.reduce_dtype)]
+        self.fp16_scaler = None
+        if cfg.compute_precision.grad_scaler and fp16_modules:
+            logger.info(f"OPTIONS -- grad scaler for fp16 in the student's {', '.join(fp16_modules)}")
+            self.fp16_scaler = ShardedGradScaler()
+        elif cfg.compute_precision.grad_scaler:
+            logger.warning("OPTIONS -- compute_precision.grad_scaler is ignored: the student does not use fp16")
 
         # allow restarting from a checkpoint (adapting resolution experiments)
         if cfg.student.full_pretrained_weights:

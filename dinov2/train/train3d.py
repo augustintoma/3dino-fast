@@ -14,7 +14,7 @@ import torch
 
 from dinov2.data.pretrain import make_pretrain_data_loader
 import dinov2.distributed as distributed
-from dinov2.fsdp import FSDPCheckpointer
+from dinov2.fsdp import FSDPCheckpointer, get_param_dtype
 from dinov2.logging import MetricLogger
 from dinov2.utils.config import setup_3d
 from dinov2.utils.utils import CosineScheduler
@@ -192,7 +192,9 @@ def do_test(cfg, model, iteration):
 
 def do_train(cfg, model, resume=False):
     model.train()
-    inputs_dtype = torch.half
+    # The crops are cast once, in the data loader workers, to the dtype the student backbone computes in.
+    inputs_dtype = get_param_dtype(cfg.compute_precision.student.backbone)
+    logger.info("Crops are cast to {}".format(inputs_dtype))
     fp16_scaler = model.fp16_scaler  # for mixed precision training
 
     # setup optimizer
@@ -207,6 +209,9 @@ def do_train(cfg, model, resume=False):
 
     # checkpointer
     checkpointer = FSDPCheckpointer(model, cfg.train.output_dir, optimizer=optimizer, save_to_disk=True)
+    if fp16_scaler is not None:
+        # Without its scale and growth counter a resumed run would start again from the initial scale.
+        checkpointer.add_checkpointable("fp16_scaler", fp16_scaler)
     start_iter = checkpointer.resume_or_load(cfg.MODEL.WEIGHTS, resume=resume).get("iteration", -1) + 1
     OFFICIAL_EPOCH_LENGTH = cfg.train.OFFICIAL_EPOCH_LENGTH
     max_iter = cfg.optim.epochs * OFFICIAL_EPOCH_LENGTH

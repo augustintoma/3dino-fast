@@ -19,6 +19,21 @@ from torch.distributed.fsdp.wrap import ModuleWrapPolicy
 from torch.distributed.fsdp._runtime_utils import _reshard
 
 
+_DTYPES = {
+    "fp32": torch.float32,
+    "fp16": torch.float16,
+    "bf16": torch.bfloat16,
+}
+
+
+def get_param_dtype(model_cfg):
+    """Dtype FSDP computes a module in, given the module's entry in cfg.compute_precision.student or .teacher."""
+    name = model_cfg.mixed_precision.param_dtype
+    if name not in _DTYPES:
+        raise ValueError(f"Unsupported param_dtype {name!r}: expected one of {sorted(_DTYPES)}")
+    return _DTYPES[name]
+
+
 def get_fsdp_wrapper(model_cfg, modules_to_wrap=set()):
     sharding_strategy_dict = {
         "NO_SHARD": ShardingStrategy.NO_SHARD,
@@ -26,16 +41,10 @@ def get_fsdp_wrapper(model_cfg, modules_to_wrap=set()):
         "FULL_SHARD": ShardingStrategy.FULL_SHARD,
     }
 
-    dtype_dict = {
-        "fp32": torch.float32,
-        "fp16": torch.float16,
-        "bf16": torch.bfloat16,
-    }
-
     mixed_precision_config = MixedPrecision(
-        param_dtype=dtype_dict[model_cfg.mixed_precision.param_dtype],
-        reduce_dtype=dtype_dict[model_cfg.mixed_precision.reduce_dtype],
-        buffer_dtype=dtype_dict[model_cfg.mixed_precision.buffer_dtype],
+        param_dtype=get_param_dtype(model_cfg),
+        reduce_dtype=_DTYPES[model_cfg.mixed_precision.reduce_dtype],
+        buffer_dtype=_DTYPES[model_cfg.mixed_precision.buffer_dtype],
     )
 
     sharding_strategy_config = sharding_strategy_dict[model_cfg.sharding_strategy]
