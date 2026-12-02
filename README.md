@@ -81,6 +81,34 @@ Pretraining for 125000 iterations with a ViT-Large took approximately 10 days on
 
 The training code saves the weights of the teacher in the `eval` folder every 12500 iterations.
 
+### Pre-building the cache
+
+The first time a volume is used, it is decompressed, intensity-scaled, cropped to its foreground and written to `cache-dir`.
+When this happens inside the training job, the GPUs wait while the data loader workers do that work, and no iteration is logged until a worker has finished a whole batch.
+The cache can instead be built beforehand, on CPU only:
+
+```shell
+PYTHONPATH=. python dinov2/data/precache3d.py \
+  --config-file 'dinov2/configs/ssl3d_default_config.yaml' \
+  --cache-dir 'path/to/cache_dir' \
+  --num-workers 32
+```
+
+The script uses the same transforms and cache file names as training, so a training run with the same `cache-dir` reads the prepared files.
+Volumes that are already cached are skipped, so the script can be interrupted and re-run.
+Volumes that fail to load are listed at the end (and written to `--failures-file` if given), and the exit code is then non-zero; this includes a volume whose worker process dies, for example for lack of memory.
+To spread the work over several jobs that share the cache directory, give each one a different `--shard-index` out of `--num-shards`.
+Each worker processes one volume at a time, the largest volumes first; a 512x512x300 volume needs about 0.8 GB of memory while it is processed.
+
+A cache file is written in a staging directory inside `cache-dir` (`.precache-*`) and only gets its name once it is complete.
+The script never replaces or removes a file that has the name of a cache file: several runs, and a training job, can use the same `cache-dir` at the same time, and the file that is there first stays.
+An empty or truncated file under the name of a cache file is reported as a failure and left alone; delete it and run again.
+Of a 4D volume one randomly chosen frame is cached; `--seed` makes that choice reproducible.
+
+For `.nii` and `.nii.gz` volumes the cached preprocessing is computed by `dinov2/data/fast_preprocess.py`, which returns what the original chain of MONAI transforms returns (the same voxels bit for bit, the same metadata) in a fraction of the time; other formats go through the original transforms.
+This also applies when the cache is built during training instead of beforehand.
+Decompression is faster with the optional `isal` package installed.
+
 ### High Resolution Adaptation
 
 To perform high resolution adaptation on the pretrained network, use the following command. 
