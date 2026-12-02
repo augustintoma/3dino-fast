@@ -22,6 +22,8 @@ from dinov2.utils.utils import CosineScheduler
 from dinov2.train.ssl_meta_arch import SSLMetaArch
 
 torch.backends.cuda.matmul.allow_tf32 = True  # PyTorch 1.12 sets this to False by default
+torch.backends.cudnn.allow_tf32 = True
+torch.backends.cudnn.benchmark = True
 logger = logging.getLogger("dinov2")
 
 
@@ -175,9 +177,6 @@ def do_train(cfg, model, resume=False):
     metric_logger = MetricLogger(delimiter="  ", output_file=metrics_file)
     header = "Training"
 
-    import time
-    st = time.time()
-
     for data in metric_logger.log_every(
         data_loader,
         5,
@@ -185,7 +184,6 @@ def do_train(cfg, model, resume=False):
         max_iter,
         start_iter,
     ):
-        print(f'batch time: {time.time() - st}')
         current_batch_size = data["collated_global_crops"].shape[0] / 2
         if iteration > max_iter:
             return
@@ -219,16 +217,20 @@ def do_train(cfg, model, resume=False):
         # perform teacher EMA update
         model.update_teacher(mom)
 
-        # logging
-        if distributed.get_global_size() > 1:
-            for v in loss_dict.values():
-                torch.distributed.all_reduce(v)
-        loss_dict_reduced = {k: v.item() / distributed.get_global_size() for k, v in loss_dict.items()}
+        # Coalesce distributed all_reduce and host sync into a single stacked tensor transfer
+        loss_keys = list(loss_dict.keys())
+        loss_vec = torch.stack([loss_dict[k].detach().float() for k in loss_keys])
+        world_size = distributed.get_global_size()
+        if world_size > 1:
+            torch.distributed.all_reduce(loss_vec)
+            loss_vec.div_(world_size)
+        loss_vals = loss_vec.tolist()
+        loss_dict_reduced = dict(zip(loss_keys, loss_vals))
 
-        if math.isnan(sum(loss_dict_reduced.values())):
+        if math.isnan(sum(loss_vals)):
             logger.info("NaN detected")
             raise AssertionError
-        losses_reduced = sum(loss for loss in loss_dict_reduced.values())
+        losses_reduced = sum(loss_vals)
 
         metric_logger.update(lr=lr)
         metric_logger.update(wd=wd)
@@ -245,7 +247,6 @@ def do_train(cfg, model, resume=False):
 
         iteration = iteration + 1
 
-        st = time.time()
     metric_logger.synchronize_between_processes()
     return {k: meter.global_avg for k, meter in metric_logger.meters.items()}
 

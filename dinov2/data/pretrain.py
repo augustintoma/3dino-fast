@@ -161,5 +161,7 @@ def make_pretrain_data_loader(cfg, inputs_dtype, seed=0):
         sampler_type=sampler_type,
         sampler_advance=0,
         drop_last=True,
+        persistent_workers=(cfg.train.num_workers > 0),
+        prefetch_factor=1 if cfg.train.num_workers > 0 else None,
         collate_fn=collate_fn,
     )

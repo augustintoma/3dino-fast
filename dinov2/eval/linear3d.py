@@ -515,16 +515,16 @@ def run_eval_linear(
     val_data_loader = make_data_loader(
         dataset=val_dataset,
         batch_size=batch_size,
-        num_workers=0,
+        num_workers=num_workers,
         sampler_type=SamplerType.DISTRIBUTED,
         drop_last=False,
         shuffle=False,
-        persistent_workers=False,
+        persistent_workers=(num_workers > 0),
     )
     test_data_loader = make_data_loader(
         dataset=test_dataset,
         batch_size=batch_size,
-        num_workers=0,
+        num_workers=num_workers,
         sampler_type=SamplerType.DISTRIBUTED,
         drop_last=False,
         shuffle=False,

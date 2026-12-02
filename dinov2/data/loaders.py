@@ -18,6 +18,7 @@ import json
 
 from .fast_cache import FastNpyDictDataset, FastNpyPretrainDataset, is_precached_datalist
 from .samplers import EpochSampler, InfiniteSampler, ShardedInfiniteSampler
+from .worker_seeding import seed_worker_transforms
 
 
 logger = logging.getLogger("dinov2")
@@ -307,6 +308,28 @@ def _make_sampler(
 T = TypeVar("T")
 
 
+def _worker_init_fn(worker_id: int) -> None:
+    """Cap inner-worker library thread pools and seed per-worker MONAI transforms.
+
+    1. Prevents NumPy/SciPy/OpenBLAS/MKL/ITK calls inside MONAI transforms from
+       spawning multi-threaded pools per worker process.
+    2. Gives each worker distinct random states across all MONAI transforms
+       (including nested transforms inside DataAugmentationDINO3d), derived from
+       PyTorch's per-worker seed.
+    """
+    for env_var in (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS",
+    ):
+        os.environ[env_var] = "1"
+    torch.set_num_threads(1)
+    seed_worker_transforms(worker_id)
+
+
 def make_data_loader(
     *,
     dataset,
@@ -319,7 +342,9 @@ def make_data_loader(
     sampler_advance: int = 0,
     drop_last: bool = True,
     persistent_workers: bool = False,
+    prefetch_factor: Optional[int] = None,
     collate_fn: Optional[Callable[[List[T]], Any]] = None,
+    worker_init_fn: Optional[Callable[[int], None]] = _worker_init_fn,
 ):
     """
     Creates a data loader with the specified parameters.
@@ -335,7 +360,9 @@ def make_data_loader(
         sampler_advance: How many samples to skip (when applicable).
         drop_last: Whether the last non-full batch of data should be dropped.
         persistent_workers: maintain the workers Dataset instances alive after a dataset has been consumed once.
+        prefetch_factor: Number of batches loaded in advance by each worker (only used when num_workers > 0).
         collate_fn: Function that performs batch collation
+        worker_init_fn: Worker init hook (defaults to thread capping + MONAI transform seeding).
     """
 
     sampler = _make_sampler(
@@ -348,16 +375,22 @@ def make_data_loader(
     )
 
     logger.info("using PyTorch data loader")
-    data_loader = torch.utils.data.DataLoader(
-        dataset,
+    loader_kwargs = dict(
         sampler=sampler,
         batch_size=batch_size,
         num_workers=num_workers,
         pin_memory=True,
         drop_last=drop_last,
-        persistent_workers=persistent_workers,
+        persistent_workers=(persistent_workers and num_workers > 0),
         collate_fn=collate_fn,
     )
+    if num_workers > 0:
+        if worker_init_fn is not None:
+            loader_kwargs["worker_init_fn"] = worker_init_fn
+        if prefetch_factor is not None:
+            loader_kwargs["prefetch_factor"] = prefetch_factor
+
+    data_loader = torch.utils.data.DataLoader(dataset, **loader_kwargs)
 
     try:
         logger.info(f"# of batches: {len(data_loader):,d}")
