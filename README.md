@@ -119,6 +119,21 @@ By default (`--mode monai`) it writes the same cache files for pretraining, comp
 With `--mode fast-npy` it stores the volumes as `.npy` files with a manifest, `precached_datalist.json`, that is given to training as `train.dataset_path`.
 That mode also covers the segmentation and classification datasets (`--task`) and can run its transforms on a GPU (`--device`); its values are close to those of the MONAI transforms but not bit-identical, and with `--dtype float16` the files are half as large.
 
+### Measuring how fast the storage delivers the cache
+
+Every sample that training uses is one cache file of tens to hundreds of MB: when the cache is on slow storage, a network mount for example, the GPUs wait for these files.
+`tools/benchmark_read_throughput.py` measures how many bytes per second the storage delivers while 1, 4, 16 and 64 files are read at the same time (20 seconds each, no GPU needed).
+It is given the cache directory, or a datalist, for which it also estimates the size of all entries and the hours that one pass over them takes:
+
+```shell
+python tools/benchmark_read_throughput.py 'path/to/cache_dir'
+python tools/benchmark_read_throughput.py 'path/to/precached_datalist.json' --streams 8 32 --cold
+```
+
+The summary names the number of parallel readers that was fastest and the number of files per second that its rate amounts to.
+Training cannot read more samples per second than that from this storage: if it is far below what the GPUs consume (their batch size together, divided by the seconds of an iteration that does not wait for data), training is storage-bound.
+Files that were read before, by an earlier run or by training, may be served from memory and look faster than the storage is; `--cold` asks the kernel to drop each file from memory before it is read.
+
 ### High Resolution Adaptation
 
 To perform high resolution adaptation on the pretrained network, use the following command. 
