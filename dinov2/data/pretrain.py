@@ -22,6 +22,7 @@ import dinov2.distributed as distributed
 
 from .augmentations import CropForegroundSwapSliceDims, DataAugmentationDINO3d
 from .collate import collate_crops_only, collate_data_and_cast
+from .crop_sets import OneBatchAtATime, RepeatedAugmentation, collate_crop_sets
 from .gpu_augmentations import CPUCropOnlyDINO3d
 from .loaders import SamplerType, make_data_loader, make_dataset_3d
 from .local_window import LocalFirst, LocalWindowSampler, WindowIndex, WindowLayout, cache_sources, start_copier
@@ -95,6 +96,14 @@ def make_pretrain_augmentation(cfg):
     )
 
 
+def crop_sets_per_volume(cfg):
+    """Number of training samples made from every volume a data loader worker loads (dinov2/data/crop_sets.py)."""
+    count = int(cfg.train.get("crop_sets_per_volume", 1))
+    if count < 1:
+        raise ValueError(f"train.crop_sets_per_volume must be 1 or more, got {count}")
+    return count
+
+
 def local_window_layout(cfg):
     """
     The window of the cache on the local disk that cfg.train.local_window describes (dinov2/data/local_window.py).
@@ -114,14 +123,19 @@ def make_pretrain_dataset(cfg, augment=True):
 
     Args:
         cfg: Training config (uses cfg.train.dataset_path, cfg.train.cache_dir, cfg.train.data_min_axis_size,
-            cfg.train.local_window and, if augment is True, cfg.crops).
+            cfg.train.local_window and, if augment is True, cfg.crops and cfg.train.crop_sets_per_volume).
         augment: If False, the dataset stops after the cached preprocessing and returns the cached volume.
     Returns:
-        The created dataset.
+        The created dataset. With cfg.train.crop_sets_per_volume above 1, an item of the augmented dataset is
+        the list of that many samples of the volume.
     """
     # Compose the loading and intensity scaling here to cache transforms in monai persistent dataset
     cached = make_cached_preprocessing()
-    transforms = cached + [make_pretrain_augmentation(cfg)] if augment else cached
+    transforms = cached
+    if augment:
+        count = crop_sets_per_volume(cfg)
+        augmentation = make_pretrain_augmentation(cfg)
+        transforms = cached + [augmentation if count == 1 else RepeatedAugmentation(augmentation, count)]
     layout = local_window_layout(cfg)
     return make_dataset_3d(
         dataset_path=cfg.train.dataset_path,
@@ -150,7 +164,7 @@ def make_local_window_sampler(cfg, dataset, seed=0):
     if distributed.get_local_rank() == 0:
         start_copier(cfg)
     logger.info(f"sampler: local window in {layout.root}")
-    return LocalWindowSampler(layout=layout, index=index, seed=seed)
+    return LocalWindowSampler(layout=layout, index=index, seed=seed, samples_per_draw=crop_sets_per_volume(cfg))
 
 
 def make_pretrain_collate(cfg, inputs_dtype):
@@ -192,6 +206,9 @@ def make_pretrain_data_loader(cfg, inputs_dtype, seed=0):
     With cfg.train.local_window.dir the sampler draws from the volumes whose cache files are on the local disk
     at that moment, instead of from the whole dataset.
 
+    With cfg.train.crop_sets_per_volume above 1 the workers make that many batches from every batch of volumes
+    they load. The loader still yields one batch at a time.
+
     Args:
         cfg: Training config.
         inputs_dtype: dtype the collated crops are cast to.
@@ -200,6 +217,10 @@ def make_pretrain_data_loader(cfg, inputs_dtype, seed=0):
         The created data loader.
     """
     collate_fn = make_pretrain_collate(cfg, inputs_dtype)
+    count = crop_sets_per_volume(cfg)
+    if count > 1:
+        logger.info(f"making {count} crop sets from every loaded volume")
+        collate_fn = partial(collate_crop_sets, collate=collate_fn, count=count)
 
     # setup data loader
     dataset = make_pretrain_dataset(cfg)
@@ -207,7 +228,7 @@ def make_pretrain_data_loader(cfg, inputs_dtype, seed=0):
     sampler = None
     if local_window_layout(cfg) is not None:
         sampler = make_local_window_sampler(cfg, dataset, seed=seed)
-    return make_data_loader(
+    data_loader = make_data_loader(
         dataset=dataset,
         batch_size=cfg.train.batch_size_per_gpu,
         num_workers=cfg.train.num_workers,
@@ -221,3 +242,4 @@ def make_pretrain_data_loader(cfg, inputs_dtype, seed=0):
         prefetch_factor=1 if cfg.train.num_workers > 0 else None,
         collate_fn=collate_fn,
     )
+    return data_loader if count == 1 else OneBatchAtATime(data_loader, seed=seed)

@@ -177,6 +177,23 @@ PYTHONPATH=. python dinov2/data/local_window.py \
 
 Without `--exit-when-full` the script keeps the window rolling like the copier of a training job does; a training job that finds a copier at work uses it.
 
+### Several training samples per loaded volume
+
+To make a training sample, a data loader worker reads the whole cached volume, converts it to float32, and then cuts out and resizes the crops.
+For a large volume most of that time goes into the first part: on one core, a 512x512x300 float16 volume takes about 0.17 s to read and convert, and 0.05 s to crop.
+
+`train.crop_sets_per_volume=4` makes four training samples from every volume a worker loads.
+The worker still loads a batch of volumes, and makes four batches from it, each with one random set of crops of every volume, so a batch holds as many different volumes as before.
+Training gets the batches one at a time, mixed with the batches made from the volumes before and after them.
+
+With 3 workers on a 4-core machine, 512x512x300 volumes that are in memory and workers that only crop (`train.gpu_augmentations=true`), the data loader delivers 10.9 samples per second with one crop set per volume, 16.5 with two and 25.7 with four (9.5, 15.3 and 23.3 with the crop sizes of the high-resolution stage).
+With the CPU augmentations, which take longer than reading the volume, it is 7.2, 9.5 and 10.7.
+
+What this changes for training: a volume is used four times within a few iterations, with other random crops each time, and the sampler goes through the dataset a quarter as fast.
+With a local window, every crop set counts as a use of the volume.
+A worker returns four batches at a time, and up to eight wait in the training process: use fewer workers, and expect each to hold more memory.
+The default is 1, which is the pipeline as it was.
+
 ### High Resolution Adaptation
 
 To perform high resolution adaptation on the pretrained network, use the following command. 
