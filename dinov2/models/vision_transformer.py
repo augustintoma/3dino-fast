@@ -400,15 +400,23 @@ class DinoVisionTransformer3d(DinoVisionTransformer):
     def get_self_attention(self, x, reshape=False):
         B, _, w, h, d = x.shape
         x = self.prepare_tokens_with_masks(x, masks=None)
-        
-        i = 0
-        for block_chunk in self.blocks:
-            for blk in block_chunk[i:]:  # Passing the nn.Identity()
-                if i == len(self.blocks) - 1:
-                    x, attn = blk(x, return_attn=True)    
+
+        if self.chunked_blocks:
+            i, total_block_len = 0, len(self.blocks[-1])
+            for block_chunk in self.blocks:
+                for blk in block_chunk[i:]:  # Passing the nn.Identity()
+                    if i == total_block_len - 1:
+                        x, attn = blk(x, return_attn=True)
+                    else:
+                        x = blk(x)
+                    i += 1
+        else:
+            total_block_len = len(self.blocks)
+            for i, blk in enumerate(self.blocks):
+                if i == total_block_len - 1:
+                    x, attn = blk(x, return_attn=True)
                 else:
                     x = blk(x)
-                i += 1
 
         if reshape:
             attn = attn[:, :, 0, 1:].reshape(

@@ -150,18 +150,18 @@ class UNETRHead(nn.Module):
         return x2, x3, x4, x
 
     def forward(self, x_in):
-
-        x2, x3, x4, x = self.forward_features_multi(x_in)
-        enc1 = self.encoder1(x_in)
-        enc2 = self.encoder2(self.proj_feat(x2))
-        enc3 = self.encoder3(self.proj_feat(x3))
-        enc4 = self.encoder4(self.proj_feat(x4))
-        dec4 = self.proj_feat(x)
-        dec3 = self.decoder5(dec4, enc4)
-        dec2 = self.decoder4(dec3, enc3)
-        dec1 = self.decoder3(dec2, enc2)
-        out = self.decoder2(dec1, enc1)
-        return self.out(out)
+        with self.autocast_ctx():
+            x2, x3, x4, x = self.forward_features_multi(x_in)
+            enc1 = self.encoder1(x_in)
+            enc2 = self.encoder2(self.proj_feat(x2))
+            enc3 = self.encoder3(self.proj_feat(x3))
+            enc4 = self.encoder4(self.proj_feat(x4))
+            dec4 = self.proj_feat(x)
+            dec3 = self.decoder5(dec4, enc4)
+            dec2 = self.decoder4(dec3, enc3)
+            dec1 = self.decoder3(dec2, enc2)
+            out = self.decoder2(dec1, enc1)
+            return self.out(out)
 
 
 class LinearDecoderHead(nn.Module):
@@ -215,11 +215,12 @@ class LinearDecoderHead(nn.Module):
 
     def forward(self, inputs):
         """Forward function."""
-        features = self.forward_features_multi(inputs)
-        cat_feats = torch.cat(features, dim=1)
-        cat_feats = self.bn(cat_feats)
-        logits = self.conv_seg(cat_feats)
-        return self.resize(logits)
+        with self.autocast_ctx():
+            features = self.forward_features_multi(inputs)
+            cat_feats = torch.cat(features, dim=1)
+            cat_feats = self.bn(cat_feats)
+            logits = self.conv_seg(cat_feats)
+            return self.resize(logits)
 
 
 class ViTAdapterUNETRHead(nn.Module):
@@ -258,16 +259,16 @@ class ViTAdapterUNETRHead(nn.Module):
         self.out = UnetOutBlock(spatial_dims=3, in_channels=self.feature_size, out_channels=num_classes)
 
     def forward(self, x_in):
+        with self.autocast_ctx():
+            f1, f2, f3, f4 = self.feature_model(x_in)
+            enc0 = self.encoder1(x_in)  # H, W, D, F
+            enc1 = self.encoder2(f1)  # H/2, W/2, D/2, F
+            enc2 = self.encoder3(f2)  # H/4, W/4, D/4, 2F
+            enc3 = self.encoder4(f3)  # H/8, W/8, D/8, 4F
+            enc4 = self.encoder5(f4)  # H/16, W/16, D/16, 8F
 
-        f1, f2, f3, f4 = self.feature_model(x_in)
-        enc0 = self.encoder1(x_in)  # H, W, D, F
-        enc1 = self.encoder2(f1)  # H/2, W/2, D/2, F
-        enc2 = self.encoder3(f2)  # H/4, W/4, D/4, 2F
-        enc3 = self.encoder4(f3)  # H/8, W/8, D/8, 4F
-        enc4 = self.encoder5(f4)  # H/16, W/16, D/16, 8F
-
-        dec2 = self.decoder4(enc4, enc3)  # H/8, W/8, D/8, 4F
-        dec1 = self.decoder3(dec2, enc2)  # H/4, W/4, D/4, 2F
-        dec0 = self.decoder2(dec1, enc1)  # H/2, W/2, D/2, F
-        out = self.decoder1(dec0, enc0)  # H, W, D, F
-        return self.out(out)  # H, W, D, num_classes
+            dec2 = self.decoder4(enc4, enc3)  # H/8, W/8, D/8, 4F
+            dec1 = self.decoder3(dec2, enc2)  # H/4, W/4, D/4, 2F
+            dec0 = self.decoder2(dec1, enc1)  # H/2, W/2, D/2, F
+            out = self.decoder1(dec0, enc0)  # H, W, D, F
+            return self.out(out)  # H, W, D, num_classes

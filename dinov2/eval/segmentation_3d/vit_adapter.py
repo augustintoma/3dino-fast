@@ -11,7 +11,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.init import normal_
-from .adapter_modules import SpatialPriorModule, InteractionBlock, deform_inputs, MSDeformAttn, InteractionBlockWithCls
+from .adapter_modules import (
+    SpatialPriorModule,
+    InteractionBlock,
+    deform_inputs,
+    MSDeformAttn,
+    InteractionBlockWithCls,
+    make_norm_3d,
+)
 
 
 class ViTAdapter(nn.Module):
@@ -55,10 +62,10 @@ class ViTAdapter(nn.Module):
         self.channel_merge2 = nn.Conv3d(embed_dim * self.input_channels, embed_dim, kernel_size=1)
         self.channel_merge3 = nn.Conv3d(embed_dim * self.input_channels, embed_dim, kernel_size=1)
         self.channel_merge4 = nn.Conv3d(embed_dim * self.input_channels, embed_dim, kernel_size=1)
-        self.norm1 = nn.SyncBatchNorm(embed_dim)
-        self.norm2 = nn.SyncBatchNorm(embed_dim)
-        self.norm3 = nn.SyncBatchNorm(embed_dim)
-        self.norm4 = nn.SyncBatchNorm(embed_dim)
+        self.norm1 = make_norm_3d(embed_dim)
+        self.norm2 = make_norm_3d(embed_dim)
+        self.norm3 = make_norm_3d(embed_dim)
+        self.norm4 = make_norm_3d(embed_dim)
 
         self.up.apply(self._init_weights)
         self.spm.apply(self._init_weights)
@@ -71,7 +78,7 @@ class ViTAdapter(nn.Module):
             torch.nn.init.trunc_normal_(m.weight, std=0.02)
             if isinstance(m, nn.Linear) and m.bias is not None:
                 nn.init.constant_(m.bias, 0)
-        elif isinstance(m, nn.LayerNorm) or isinstance(m, nn.BatchNorm3d):
+        elif isinstance(m, (nn.LayerNorm, nn.BatchNorm3d, nn.SyncBatchNorm)):
             nn.init.constant_(m.bias, 0)
             nn.init.constant_(m.weight, 1.0)
         elif isinstance(m, nn.Conv3d) or isinstance(m, nn.ConvTranspose3d):

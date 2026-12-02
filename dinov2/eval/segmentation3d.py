@@ -100,11 +100,17 @@ def add_seg_args(parser):
     return parser
 
 
-def train_iter(model, batch, optimizer, scheduler, loss_function, scaler):
-    x, y = (batch["image"].cuda(), batch["label"].cuda())
-    logits = model(x)
-    loss = loss_function(logits, y)
-    optimizer.zero_grad()
+def train_iter(model, batch, optimizer, scheduler, loss_function, scaler, autocast_ctx=None):
+    x = batch["image"].cuda(non_blocking=True)
+    y = batch["label"].cuda(non_blocking=True)
+    optimizer.zero_grad(set_to_none=True)
+    if autocast_ctx is not None:
+        with autocast_ctx():
+            logits = model(x)
+    else:
+        logits = model(x)
+    # Compute Dice/CE loss in FP32 for numerical stability while keeping forward/backward in AMP
+    loss = loss_function(logits.float(), y)
     scaler.scale(loss).backward()
     scaler.step(optimizer)
     scaler.update()
@@ -112,11 +118,16 @@ def train_iter(model, batch, optimizer, scheduler, loss_function, scaler):
     return loss.item()
 
 
-def val_iter(model, batch, metric, image_size, batch_size, overlap=0.5):
-    x, y = (batch["image"].cuda(), batch["label"].cuda())
-    logits = sliding_window_inference(x, image_size, batch_size, model, overlap=overlap)
+def val_iter(model, batch, metric, image_size, batch_size, overlap=0.5, autocast_ctx=None):
+    x = batch["image"].cuda(non_blocking=True)
+    y = batch["label"].cuda(non_blocking=True)
+    if autocast_ctx is not None:
+        with autocast_ctx():
+            logits = sliding_window_inference(x, image_size, batch_size, model, overlap=overlap)
+    else:
+        logits = sliding_window_inference(x, image_size, batch_size, model, overlap=overlap)
 
-    iter_metric = metric(logits, y)
+    iter_metric = metric(logits.float(), y)
     return iter_metric
 
 
@@ -146,7 +157,7 @@ def do_finetune(feature_model, autocast_dtype, args):
         seed=0,
         sampler_type=SamplerType.SHARDED_INFINITE,
         drop_last=False,
-        persistent_workers=True,
+        persistent_workers=(args.num_workers > 0),
         collate_fn=list_data_collate
     )
     val_loader = make_data_loader(
@@ -157,7 +168,7 @@ def do_finetune(feature_model, autocast_dtype, args):
         seed=0,
         sampler_type=SamplerType.DISTRIBUTED,
         drop_last=False,
-        persistent_workers=False,
+        persistent_workers=(args.num_workers > 0),
         collate_fn=list_data_collate
     )
     test_loader = make_data_loader(
@@ -173,6 +184,8 @@ def do_finetune(feature_model, autocast_dtype, args):
     )
 
     # get model
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
     autocast_ctx = partial(torch.cuda.amp.autocast, enabled=True, dtype=autocast_dtype)
     scaler = torch.cuda.amp.GradScaler()
     if args.segmentation_head == 'UNETR':
@@ -240,7 +253,8 @@ def do_finetune(feature_model, autocast_dtype, args):
             optimizer=optimizer,
             scheduler=scheduler,
             loss_function=loss_fn,
-            scaler=scaler
+            scaler=scaler,
+            autocast_ctx=autocast_ctx,
         )
         train_loss_sum += train_loss
 
@@ -261,7 +275,8 @@ def do_finetune(feature_model, autocast_dtype, args):
                         image_size=(args.image_size,) * 3,
                         batch_size=args.batch_size,
                         metric=dice_metric,
-                        overlap=0.
+                        overlap=0.,
+                        autocast_ctx=autocast_ctx,
                     )
 
                     total_val_dice += val_dice
@@ -315,7 +330,8 @@ def do_finetune(feature_model, autocast_dtype, args):
                 image_size=(args.image_size,) * 3,
                 batch_size=args.batch_size,
                 metric=dice_metric,
-                overlap=0.75
+                overlap=0.75,
+                autocast_ctx=autocast_ctx,
             )
 
             total_test_dice += test_dice

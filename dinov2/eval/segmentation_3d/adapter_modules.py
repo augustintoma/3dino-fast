@@ -47,15 +47,40 @@ class DropPath(nn.Module):
         return drop_path(x, self.drop_prob, self.training)
 
 
-def ms_deform_attn_core_pytorch(value, value_spatial_shapes, sampling_locations, attention_weights):
-    # for debug and test only,
-    # need to use cuda version instead
+_DEFORM_INPUTS_CACHE = {}
+_SPATIAL_SHAPES_HOST_CACHE = {}
+
+
+def make_norm_3d(num_features: int) -> nn.Module:
+    """Use BatchNorm3d on single-GPU runs and SyncBatchNorm only in multi-GPU distributed mode."""
+    if (
+        torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size() > 1
+    ):
+        return nn.SyncBatchNorm(num_features)
+    return nn.BatchNorm3d(num_features)
+
+
+def _get_host_spatial_shapes(spatial_shapes):
+    cached = _SPATIAL_SHAPES_HOST_CACHE.get(id(spatial_shapes))
+    if cached is not None:
+        return cached
+    if isinstance(spatial_shapes, torch.Tensor):
+        return tuple(tuple(int(v) for v in row) for row in spatial_shapes.tolist())
+    return tuple(tuple(int(v) for v in row) for row in spatial_shapes)
+
+
+def ms_deform_attn_core_pytorch(value, value_spatial_shapes, sampling_locations, attention_weights, host_shapes=None):
+    # Pure-PyTorch 3D deformable attention fallback (with zero CUDA-CPU syncs
+    # when host_shapes is cached, and AMP-safe dtype matching for grid_sample).
     N_, S_, M_, C_ = value.shape
     _, Lq_, M_, L_, P_, _ = sampling_locations.shape
-    value_list = value.split([H_ * W_ * D_ for H_, W_, D_ in value_spatial_shapes], dim=1)
-    sampling_grids = 2 * sampling_locations - 1
+    shapes = host_shapes if host_shapes is not None else _get_host_spatial_shapes(value_spatial_shapes)
+    value_list = value.split([H_ * W_ * D_ for H_, W_, D_ in shapes], dim=1)
+    sampling_grids = (2 * sampling_locations - 1).to(dtype=value.dtype)
     sampling_value_list = []
-    for lid_, (H_, W_, D_) in enumerate(value_spatial_shapes):
+    for lid_, (H_, W_, D_) in enumerate(shapes):
         # N_, H_*W_*D_, M_, C_ -> N_, H_*W_*D_, M_*C_ -> N_, M_*C_, H_*W_*D_ -> N_*M_, C_, H_, W_, D_
         value_l_ = value_list[lid_].flatten(2).transpose(1, 2).reshape(N_ * M_, C_, H_, W_, D_)
         # N_, Lq_, M_, P_, 3 -> N_, M_, Lq_, P_, 3 -> N_*M_, Lq_, P_, 3
@@ -65,7 +90,7 @@ def ms_deform_attn_core_pytorch(value, value_spatial_shapes, sampling_locations,
                                           padding_mode='zeros', align_corners=False).squeeze(4)
         sampling_value_list.append(sampling_value_l_)
     # (N_, Lq_, M_, L_, P_) -> (N_, M_, Lq_, L_, P_) -> (N_, M_, 1, Lq_, L_*P_)
-    attention_weights = attention_weights.transpose(1, 2).reshape(N_ * M_, 1, Lq_, L_ * P_)
+    attention_weights = attention_weights.to(dtype=value.dtype).transpose(1, 2).reshape(N_ * M_, 1, Lq_, L_ * P_)
     output = (torch.stack(sampling_value_list, dim=-2).flatten(-2) *
               attention_weights).sum(-1).view(N_, M_ * C_, Lq_)
     return output.transpose(1, 2).contiguous()
@@ -143,9 +168,8 @@ class MSDeformAttn(nn.Module):
 
         N, Len_q, _ = query.shape
         N, Len_in, _ = input_flatten.shape
-        assert (input_spatial_shapes[:, 0] *
-                input_spatial_shapes[:, 1] *
-                input_spatial_shapes[:, 2]).sum() == Len_in
+        host_shapes = _get_host_spatial_shapes(input_spatial_shapes)
+        assert sum(H_ * W_ * D_ for H_, W_, D_ in host_shapes) == Len_in
 
         value = self.value_proj(input_flatten)
         if input_padding_mask is not None:
@@ -171,7 +195,9 @@ class MSDeformAttn(nn.Module):
                 .format(reference_points.shape[-1]))
         # output = MSDeformAttnFunction.apply(value, input_spatial_shapes, input_level_start_index,
         #                                     sampling_locations, attention_weights, self.im2col_step)
-        output = ms_deform_attn_core_pytorch(value, input_spatial_shapes, sampling_locations, attention_weights)
+        output = ms_deform_attn_core_pytorch(
+            value, input_spatial_shapes, sampling_locations, attention_weights, host_shapes=host_shapes
+        )
         output = self.output_proj(output)
         return output
 
@@ -182,7 +208,8 @@ def get_reference_points(spatial_shapes, device):
         ref_y, ref_x, ref_z = torch.meshgrid(
             torch.linspace(0.5, H_ - 0.5, H_, dtype=torch.float32, device=device),
             torch.linspace(0.5, W_ - 0.5, W_, dtype=torch.float32, device=device),
-            torch.linspace(0.5, D_ - 0.5, D_, dtype=torch.float32, device=device)
+            torch.linspace(0.5, D_ - 0.5, D_, dtype=torch.float32, device=device),
+            indexing="ij",
         )
         ref_y = ref_y.reshape(-1)[None] / H_
         ref_x = ref_x.reshape(-1)[None] / W_
@@ -196,24 +223,28 @@ def get_reference_points(spatial_shapes, device):
 
 def deform_inputs(x):
     bs, c, h, w, d = x.shape
-    spatial_shapes = torch.as_tensor([(h // 4, w // 4, d // 4),
-                                      (h // 8, w // 8, d // 8),
-                                      (h // 16, w // 16, d // 16)],
-                                     dtype=torch.long, device=x.device)
-    level_start_index = torch.cat((spatial_shapes.new_zeros(
-        (1,)), spatial_shapes.prod(1).cumsum(0)[:-1]))
-    reference_points = get_reference_points([(h // 16, w // 16, d // 16)], x.device)
-    deform_inputs1 = [reference_points, spatial_shapes, level_start_index]
+    cache_key = (h, w, d, str(x.device))
+    cached = _DEFORM_INPUTS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
 
-    spatial_shapes = torch.as_tensor([(h // 16, w // 16, d // 16)], dtype=torch.long, device=x.device)
-    level_start_index = torch.cat((spatial_shapes.new_zeros(
-        (1,)), spatial_shapes.prod(1).cumsum(0)[:-1]))
-    reference_points = get_reference_points([(h // 4, w // 4, d // 4),
-                                             (h // 8, w // 8, d // 8),
-                                             (h // 16, w // 16, d // 16)], x.device)
-    deform_inputs2 = [reference_points, spatial_shapes, level_start_index]
+    shapes1_host = ((h // 4, w // 4, d // 4), (h // 8, w // 8, d // 8), (h // 16, w // 16, d // 16))
+    spatial_shapes1 = torch.as_tensor(shapes1_host, dtype=torch.long, device=x.device)
+    _SPATIAL_SHAPES_HOST_CACHE[id(spatial_shapes1)] = shapes1_host
+    level_start_index1 = torch.cat((spatial_shapes1.new_zeros((1,)), spatial_shapes1.prod(1).cumsum(0)[:-1]))
+    reference_points1 = get_reference_points([(h // 16, w // 16, d // 16)], x.device)
+    deform_inputs1 = [reference_points1, spatial_shapes1, level_start_index1]
 
-    return deform_inputs1, deform_inputs2
+    shapes2_host = ((h // 16, w // 16, d // 16),)
+    spatial_shapes2 = torch.as_tensor(shapes2_host, dtype=torch.long, device=x.device)
+    _SPATIAL_SHAPES_HOST_CACHE[id(spatial_shapes2)] = shapes2_host
+    level_start_index2 = torch.cat((spatial_shapes2.new_zeros((1,)), spatial_shapes2.prod(1).cumsum(0)[:-1]))
+    reference_points2 = get_reference_points(list(shapes1_host), x.device)
+    deform_inputs2 = [reference_points2, spatial_shapes2, level_start_index2]
+
+    result = (deform_inputs1, deform_inputs2)
+    _DEFORM_INPUTS_CACHE[cache_key] = result
+    return result
 
 
 class ConvFFN(nn.Module):
@@ -419,28 +450,28 @@ class SpatialPriorModule(nn.Module):
 
         self.stem = nn.Sequential(*[
             nn.Conv3d(in_channels, inplanes, kernel_size=3, stride=2, padding=1, bias=False),
-            nn.SyncBatchNorm(inplanes),
+            make_norm_3d(inplanes),
             nn.ReLU(inplace=True),
             nn.Conv3d(inplanes, inplanes, kernel_size=3, stride=1, padding=1, bias=False),
-            nn.SyncBatchNorm(inplanes),
+            make_norm_3d(inplanes),
             nn.ReLU(inplace=True),
             nn.Conv3d(inplanes, inplanes, kernel_size=3, stride=1, padding=1, bias=False),
-            nn.SyncBatchNorm(inplanes),
+            make_norm_3d(inplanes),
             nn.ReLU(inplace=True),
         ])
         self.conv2 = nn.Sequential(*[
             nn.Conv3d(inplanes, 2 * inplanes, kernel_size=3, stride=2, padding=1, bias=False),
-            nn.SyncBatchNorm(2 * inplanes),
+            make_norm_3d(2 * inplanes),
             nn.ReLU(inplace=True)
         ])
         self.conv3 = nn.Sequential(*[
             nn.Conv3d(2 * inplanes, 4 * inplanes, kernel_size=3, stride=2, padding=1, bias=False),
-            nn.SyncBatchNorm(4 * inplanes),
+            make_norm_3d(4 * inplanes),
             nn.ReLU(inplace=True)
         ])
         self.conv4 = nn.Sequential(*[
             nn.Conv3d(4 * inplanes, 4 * inplanes, kernel_size=3, stride=2, padding=1, bias=False),
-            nn.SyncBatchNorm(4 * inplanes),
+            make_norm_3d(4 * inplanes),
             nn.ReLU(inplace=True)
         ])
         self.fc1 = nn.Conv3d(inplanes, embed_dim, kernel_size=1, stride=1, padding=0, bias=True)
