@@ -2,6 +2,7 @@ import gzip
 import json
 import os
 import random
+import signal
 import struct
 import sys
 import zlib
@@ -675,6 +676,96 @@ def test_failures_are_the_ones_the_original_transforms_raise(tmp_path):
     flat_image = _values(1, (40, 44), padded=False).astype(np.int16)
     two_dimensional = _save(tmp_path / "2d.nii.gz", flat_image, spacing=(1.0, 1.0))
     assert _assert_same_outcome(dict(two_dimensional, spacing=[1.0, 1.0, 2.0]))[0] == "error"
+
+
+def test_gzip_member_that_goes_on_after_the_voxels_is_not_inflated_to_its_end(tmp_path, monkeypatch):
+    good = _save(tmp_path / "good.nii", _values(0).astype(np.int16))
+    content = open(good["image"], "rb").read()
+    # the original transforms stop reading where the voxels end; so must this one, however long the member is
+    monkeypatch.setattr(fast_preprocess, "_MAX_TRAILING_BYTES", 1000)
+    for name, surplus, single_pass in (("a_little_longer", 1000, True), ("much_longer", 5000, False)):
+        (tmp_path / f"{name}.nii.gz").write_bytes(gzip.compress(content + b"\0" * surplus))
+        item = dict(good, image=str(tmp_path / f"{name}.nii.gz"))
+        assert (fast_preprocess._read_nifti(item["image"]) is not None) == single_pass
+        _assert_same(item, single_pass=single_pass)
+
+
+def test_compressed_files_are_read_and_only_uncompressed_ones_are_mapped(tmp_path, monkeypatch):
+    # a mapped file that another process truncates kills this process when its pages are touched; a .nii.gz is
+    # as easily rewritten as it is small, so it is read like the original transforms read it
+    mapped = []
+
+    class Recorded(fast_preprocess.mmap.mmap):
+        def __new__(cls, *args, **kwargs):
+            mapped.append(args)
+            return super().__new__(cls, *args, **kwargs)
+
+    monkeypatch.setattr(fast_preprocess.mmap, "mmap", Recorded)
+    _assert_same(_save(tmp_path / "volume.nii.gz", _values(0).astype(np.int16)), single_pass=True)
+    assert mapped == []
+    _assert_same(_save(tmp_path / "volume.nii", _values(0).astype(np.int16)), single_pass=True)
+    assert mapped  # by this transform, and by nibabel for the original ones
+
+
+def test_damaged_headers_are_left_to_the_original_transforms(tmp_path, monkeypatch):
+    frames = np.stack([_values(seed).astype(np.int16) for seed in range(3)], -1)
+    good = _save(tmp_path / "good.nii", frames)
+    content = open(good["image"], "rb").read()
+
+    # a negative number of frames
+    negative_dim = bytearray(content)
+    struct.pack_into("<h", negative_dim, 48, -2)
+    (tmp_path / "negative_dim.nii").write_bytes(bytes(negative_dim))
+    assert fast_preprocess._read_nifti(str(tmp_path / "negative_dim.nii")) is None
+    _assert_same_outcome(dict(good, image=str(tmp_path / "negative_dim.nii")))
+
+    # voxels that start far behind the header: nothing of the gap is read or copied
+    monkeypatch.setattr(fast_preprocess, "_MAX_DATA_OFFSET", 1024)
+    header = bytearray(content[:352])
+    struct.pack_into("<f", header, 108, 4096.0)  # vox_offset
+    (tmp_path / "gap.nii").write_bytes(bytes(header) + b"\0" * (4096 - 352) + content[352:])
+    assert nib.load(str(tmp_path / "gap.nii")).dataobj.offset == 4096
+    assert fast_preprocess._read_nifti(str(tmp_path / "gap.nii")) is None
+    for seed in (7, 8):
+        _assert_same(dict(good, image=str(tmp_path / "gap.nii")), single_pass=False, seed=seed)
+
+
+def test_named_pipe_is_not_opened(tmp_path):
+    good = _save(tmp_path / "good.nii.gz", _values(0).astype(np.int16))
+    os.mkfifo(tmp_path / "pipe.nii.gz")
+
+    interrupted = []
+
+    def give_up(signum, frame):
+        interrupted.append(True)
+        raise TimeoutError("opening the pipe blocks")
+
+    previous = signal.signal(signal.SIGALRM, give_up)
+    signal.setitimer(signal.ITIMER_REAL, 5, 5)  # again and again: an open() that blocks is interrupted every time
+    try:
+        assert fast_preprocess._read_nifti(str(tmp_path / "pipe.nii.gz")) is None
+        assert _assert_same_outcome(dict(good, image=str(tmp_path / "pipe.nii.gz")))[0] == "error"
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    assert not interrupted
+
+
+def test_fallback_leaves_random_numbers_alone_that_this_call_did_not_draw(tmp_path):
+    item = _save(tmp_path / "volume.nii.gz", _with_outliers(0, np.nan))  # 3D and with NaN: nothing is drawn
+    (transform,) = make_cached_preprocessing()
+    single_pass = transform._single_pass
+
+    def while_another_thread_draws(data):
+        random.random()
+        return single_pass(data)
+
+    transform._single_pass = while_another_thread_draws
+    random.seed(3)
+    expected = [random.random() for _ in range(2)][1]
+    random.seed(3)
+    transform(dict(item))
+    assert random.random() == expected
 
 
 def test_constant_volume_is_handled_like_the_original_transforms(tmp_path):

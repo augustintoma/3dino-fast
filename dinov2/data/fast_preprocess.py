@@ -32,8 +32,10 @@ import math
 import mmap
 import os
 import random
+import stat
 import sys
 import tempfile
+import threading
 import warnings
 
 from monai.data import MetaTensor, NibabelReader
@@ -64,6 +66,13 @@ _TAIL_SLACK = 1 << 14
 _HEADER_SIZE = 348
 # deflate cannot expand its input by more than this factor
 _MAX_INFLATION = 1032
+# files whose voxels start later than this (very large header extensions) are left to the original transforms
+_MAX_DATA_OFFSET = 1 << 24
+# bytes a gzip member may hold after the voxels
+_MAX_TRAILING_BYTES = 1 << 20
+
+
+_before_draw = threading.local()
 
 
 class LoadScaleCropForeground3d(Transform):
@@ -111,11 +120,12 @@ class LoadScaleCropForeground3d(Transform):
             )
 
     def __call__(self, data):
-        random_state = random.getstate()
+        _before_draw.state = None  # the state of `random` right before this call draws a time frame, if it does
         output = self._single_pass(data) if self.exact else None
         if output is None:
-            # the original transforms must draw the same time frame they would have drawn on their own
-            random.setstate(random_state)
+            if _before_draw.state is not None:
+                # the original transforms must draw the same time frame they would have drawn on their own
+                random.setstate(_before_draw.state)
             for transform in self.fallback:
                 data = transform(data)
             return data
@@ -132,14 +142,22 @@ class LoadScaleCropForeground3d(Transform):
         header, content = loaded
         try:
             return self._convert(data, path, header, content)
+        except Exception:
+            return None  # whatever went wrong: the original transforms decide what happens with this item
         finally:
             if isinstance(content, mmap.mmap):
-                # After an exception the traceback still refers to arrays in the file; it is then closed with them.
                 with contextlib.suppress(BufferError):
                     content.close()
 
     def _convert(self, data, path, header, content):
         shape, dtype = header.get_data_shape(), header.get_data_dtype()
+        # in-plane dimensions first, as in CropForegroundSwapSliceDims; an item without usable spacing is left to
+        # the original transforms, which raise their error in their own order
+        spacing = dict(data)["spacing"]
+        permutation = CropForegroundSwapSliceDims.get_permutation(spacing if spacing is not None else shape[:3])
+        if permutation is None:
+            return None
+        axes = [p - 1 for p in permutation[1:]]
         # the voxels as they are stored: first axis fastest, so indexed (frame,) z, y, x
         stored = np.frombuffer(
             content, dtype=dtype, count=int(np.prod(shape, dtype=np.int64)), offset=int(header.get_data_offset())
@@ -147,15 +165,12 @@ class LoadScaleCropForeground3d(Transform):
         frame_index = None
         if len(shape) == 4:
             # if time axis exists, select random time slice
-            frame_index = random.randint(0, shape[3] - 1) if shape[3] > 1 else 0
+            if shape[3] > 1:
+                _before_draw.state = random.getstate()
+                frame_index = random.randint(0, shape[3] - 1)
+            else:
+                frame_index = 0
             stored = stored[frame_index]
-
-        # in-plane dimensions first, as in CropForegroundSwapSliceDims
-        spacing = data["spacing"]
-        permutation = CropForegroundSwapSliceDims.get_permutation(spacing if spacing is not None else shape[:3])
-        if permutation is None:
-            raise RuntimeError('Could not determine slice dimension permutation')
-        axes = [p - 1 for p in permutation[1:]]
 
         if dtype.kind in "iu" and dtype.itemsize <= 2:
             converted = self._small_integers(stored, header, axes)
@@ -186,14 +201,13 @@ class LoadScaleCropForeground3d(Transform):
             permutation: The permutation of the loaded (channel, x, y, z) tensor.
             box: Slices of the crop along the three spatial axes of the result.
         Returns:
-            The MetaTensor, a plain tensor if monai does not track metadata, or None if monai's loader would not
-            read this file the way this transform did.
+            The MetaTensor, or None if monai's loader would not read this file the way this transform did.
         """
         try:
             loader, select_frame, replace_nan, _, crop = self.fallback
             twin = loader._loader(image, reader=_HeaderOnlyReader.like_the_reader_of(loader._loader, image))
             if not isinstance(twin, MetaTensor):
-                return output  # metadata tracking is switched off: the original transforms return plain tensors
+                return None  # whatever the loader returns without metadata tracking, it is the loader's to return
             standin = MetaTensor(torch.zeros((), dtype=torch.float32).expand(1, *shape[:3]))
             standin.copy_meta_from(twin)
             for transform in (select_frame, replace_nan):  # each of them records itself
@@ -630,9 +644,14 @@ def _read_nifti(path):
     """
     content = None
     try:
-        with open(path, "rb") as f:
-            content = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None  # opening a named pipe would block
         compressed = path.endswith(".gz")
+        with open(path, "rb") as f:
+            if compressed:
+                content = f.read()  # not mapped: a file that shrinks under a map kills the process
+            else:
+                content = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         if compressed:
             start = zlib.decompressobj(wbits=31).decompress(content[: 1 << 16], _HEADER_SIZE)
         else:
@@ -643,14 +662,18 @@ def _read_nifti(path):
         shape, dtype, offset = header.get_data_shape(), header.get_data_dtype(), int(header.get_data_offset())
         if dtype.kind not in "iuf" or dtype.itemsize > 8 or len(shape) not in (3, 4):
             return None
-        if min(shape) == 0 or max(shape[:3]) > _MAX_AXIS_SIZE or offset < _HEADER_SIZE + 4:
+        if min(shape) <= 0 or max(shape[:3]) > _MAX_AXIS_SIZE or not _HEADER_SIZE + 4 <= offset <= _MAX_DATA_OFFSET:
             return None
         size = offset + int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
         if compressed:
             if size > _MAX_INFLATION * len(content):
                 return None  # the header announces more than the file can hold: nothing is allocated for it
-            inflated = zlib.decompress(content, wbits=31, bufsize=size)
-            content.close()
+            # at most a little more than the header announces: a member that goes on is left to the original
+            # transforms, which stop reading where the voxels end
+            inflater = zlib.decompressobj(wbits=31)
+            inflated = inflater.decompress(content, size + _MAX_TRAILING_BYTES)
+            if not inflater.eof:
+                return None
             content = inflated
         if len(content) < size:
             return None
@@ -716,7 +739,7 @@ def _single_threaded():
         torch.set_num_threads(threads)
 
 
-# array sizes on which the interpolation is compared with the libraries: from 2 up to about 200,000
+# array sizes on which the interpolation is compared with the libraries: from 3 up to about 200,000
 _CHECK_SIZES = sorted({int(1.25**i) + 2 for i in range(56)})
 
 
