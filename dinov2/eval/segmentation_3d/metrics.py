@@ -4,8 +4,18 @@
 # found in the LICENSE file in the root directory of this source tree.
 
 from monai.metrics import DiceMetric
+from monai.metrics.utils import do_metric_reduction
 from monai.transforms import AsDiscrete, Compose, Activations
 from monai.data import decollate_batch
+
+
+def reduce_batch(dice_metric, dice):
+    """Reduce the Dice scores of one batch as dice_metric.aggregate() does in a single process.
+
+    In a distributed run aggregate() gathers the batches that the ranks are evaluating at that moment and returns
+    the mean over all of them on every rank, which is not the metric of this rank's batch.
+    """
+    return do_metric_reduction(dice, dice_metric.reduction)[0]
 
 
 class BTCVMetrics:
@@ -22,11 +32,11 @@ class BTCVMetrics:
         pred_list = decollate_batch(pred)
         pred_list = [self.post_pred(p) for p in pred_list]
 
-        self.dice_metric(y_pred=pred_list, y=target_list)
-        self.dice_metric_batch(y_pred=pred_list, y=target_list)
+        dice = self.dice_metric(y_pred=pred_list, y=target_list)
+        dice_batch = self.dice_metric_batch(y_pred=pred_list, y=target_list)
 
-        avg_dice = self.dice_metric.aggregate().item()
-        class_dice = self.dice_metric_batch.aggregate()
+        avg_dice = reduce_batch(self.dice_metric, dice).item()
+        class_dice = reduce_batch(self.dice_metric_batch, dice_batch)
         class_dice = [d.item() for d in class_dice]
 
         self.dice_metric.reset()
@@ -46,11 +56,11 @@ class BraTSMetrics:
         pred_list = decollate_batch(pred)
         pred_list = [self.post_pred(p) for p in pred_list]
 
-        self.dice_metric(y_pred=pred_list, y=target)
-        self.dice_metric_batch(y_pred=pred_list, y=target)
+        dice = self.dice_metric(y_pred=pred_list, y=target)
+        dice_batch = self.dice_metric_batch(y_pred=pred_list, y=target)
 
-        avg_dice = self.dice_metric.aggregate().item()
-        class_dice = self.dice_metric_batch.aggregate()
+        avg_dice = reduce_batch(self.dice_metric, dice).item()
+        class_dice = reduce_batch(self.dice_metric_batch, dice_batch)
         metric_tc = class_dice[0].item()
         metric_wt = class_dice[1].item()
         metric_et = class_dice[2].item()

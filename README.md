@@ -193,6 +193,17 @@ PYTHONPATH=. python dinov2/eval/segmentation3d.py \
   --resize-scale 1.0
 ```
 
+To finetune on several GPUs of one node, start one process per GPU with `torchrun` and the same arguments:
+
+```shell
+PYTHONPATH=. torchrun --nproc_per_node 4 --master_port 29501 dinov2/eval/segmentation3d.py \
+  ...
+```
+
+`--batch-size` is then the batch size of each GPU and the learning rate is used as given; `--epochs` times `--epoch-length` remains the number of updates.
+The gradients are averaged over the GPUs, every validation and test case is counted once, and only the first process writes `best_model.pth` and `results.json`.
+The training cases are divided among the processes: when their number is not a multiple of the number of processes, the remainder is not used.
+
 ### Adding custom segmentation datasets
 
 Adding new segmentation datasets for finetuning requires the following steps:

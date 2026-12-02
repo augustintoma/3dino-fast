@@ -4,13 +4,16 @@
 # found in the LICENSE file in the root directory of this source tree.
 
 from dinov2.data.loaders import make_segmentation_dataset_3d, preprocessing_cache_dir
-from dinov2.data import SamplerType, make_data_loader
+from dinov2.data import DictDatasetWithIndex, SamplerType, make_data_loader
+import dinov2.distributed as distributed
 from dinov2.eval.segmentation_3d.segmentation_heads import UNETRHead, LinearDecoderHead, ViTAdapterUNETRHead
 from dinov2.eval.setup import get_args_parser, setup_and_build_model_3d
 from dinov2.eval.segmentation_3d.augmentations import make_transforms
 from dinov2.eval.segmentation_3d.metrics import get_metric
+from dinov2.eval.utils import all_gather_and_flatten
 
 import torch
+from torch.nn.parallel import DistributedDataParallel
 import json
 from functools import partial
 from monai.losses import DiceCELoss, DiceLoss
@@ -154,6 +157,41 @@ def val_iter(model, batch, metric, image_size, batch_size, overlap=0.5, autocast
     return iter_metric
 
 
+def evaluate(model, loader, metric, image_size, batch_size, overlap, autocast_ctx=None):
+    """Mean Dice and per-class Dice over the cases of the loader's dataset, each case counted once.
+
+    The loader yields one case per batch, with its index in the dataset under "index" (DictDatasetWithIndex), and
+    with several ranks only the cases of this rank. The distributed sampler gives every rank the same number of
+    cases: it repeats cases from the start of the dataset when their number is not a multiple of the number of ranks.
+    """
+    case_metrics = []
+    with torch.no_grad():
+        for batch in loader:
+            dice, per_cls_dice = val_iter(
+                model=model,
+                batch=batch,
+                image_size=image_size,
+                batch_size=batch_size,
+                metric=metric,
+                overlap=overlap,
+                autocast_ctx=autocast_ctx,
+            )
+            case_metrics.append([batch["index"].item(), dice, *per_cls_dice])
+
+    if distributed.get_global_size() > 1:
+        # one row per case, in the order of the ranks; float64 holds the indices and the metrics exactly
+        case_metrics = all_gather_and_flatten(torch.tensor(case_metrics, dtype=torch.float64).cuda()).tolist()
+    # of a case that was repeated for another rank, the row of the first rank counts
+    per_case = {}
+    for index, *values in case_metrics:
+        per_case.setdefault(int(index), values)
+    if sorted(per_case) != list(range(len(loader.dataset))):
+        raise RuntimeError(f"evaluated cases {sorted(per_case)} of {len(loader.dataset)}")
+    # summed in the order of the dataset, whatever the number of ranks
+    dice, *per_cls_dice = [sum(values) / len(per_case) for values in zip(*(per_case[i] for i in sorted(per_case)))]
+    return dice, per_cls_dice
+
+
 def do_finetune(feature_model, autocast_dtype, args):
 
     # get transforms, dataset, dataloaders
@@ -181,6 +219,10 @@ def do_finetune(feature_model, autocast_dtype, args):
         cache_dir,
         args.batch_size
     )
+    num_ranks = distributed.get_global_size()
+    if len(train_ds) < num_ranks:
+        # the sharded sampler would give no rank a case, and would look for one forever
+        raise ValueError(f"{len(train_ds)} training cases are too few for {num_ranks} processes")
     train_loader = make_data_loader(
         dataset=train_ds,
         batch_size=args.batch_size,
@@ -193,7 +235,7 @@ def do_finetune(feature_model, autocast_dtype, args):
         collate_fn=list_data_collate
     )
     val_loader = make_data_loader(
-        dataset=val_ds,
+        dataset=DictDatasetWithIndex(val_ds),
         batch_size=1,
         num_workers=args.num_workers,
         shuffle=False,
@@ -204,7 +246,7 @@ def do_finetune(feature_model, autocast_dtype, args):
         collate_fn=list_data_collate
     )
     test_loader = make_data_loader(
-        dataset=test_ds,
+        dataset=DictDatasetWithIndex(test_ds),
         batch_size=1,
         num_workers=args.num_workers,
         shuffle=False,
@@ -227,6 +269,10 @@ def do_finetune(feature_model, autocast_dtype, args):
         seg_model = ViTAdapterUNETRHead(feature_model, input_channels, args.image_size, num_classes, autocast_ctx)
     else:
         raise ValueError(f"Unknown segmentation head: {args.segmentation_head}")
+    if num_ranks > 1:
+        # Batch norm (in the Linear head) would normalize with the statistics of one rank's batch and leave every
+        # rank its own running statistics for validation. Nothing changes in a model without batch norm.
+        seg_model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(seg_model)
 
     if args.train_feature_model:
         if args.segmentation_head == 'ViTAdapterUNETR':
@@ -268,62 +314,68 @@ def do_finetune(feature_model, autocast_dtype, args):
     seg_model.cuda()
     loss_fn.cuda()
 
+    # train_model is what the training step calls: with several ranks it averages the gradients over them.
+    # seg_model stays the module itself, for evaluation and for checkpoints with the same keys as before.
+    train_model = seg_model
+    if num_ranks > 1:
+        # A trained ViT has parameters that no head uses (mask_token; its last norm under the ViT-Adapter), which
+        # DDP only accepts when it is told. find_unused_parameters does not work with the gradient checkpointing
+        # of the ViT-Adapter; static_graph does: the set of used parameters is the same in every iteration.
+        train_model = DistributedDataParallel(seg_model, static_graph=args.train_feature_model)
+
     best_val_dice = -1
     train_loss_sum = 0
+    num_updates = 0
     iters_list = []
     train_loss_list = []
     val_dice_list = []
     val_per_cls_dice_list = []
 
-    for it, train_data in enumerate(train_loader):
+    train_batches = iter(train_loader)
+    for it in range(max_iter + 1):
 
-        # train for one iteration
-        train_loss = train_iter(
-            model=seg_model,
-            batch=train_data,
-            optimizer=optimizer,
-            scheduler=scheduler,
-            loss_function=loss_fn,
-            scaler=scaler,
-            autocast_ctx=autocast_ctx,
-        )
-        train_loss_sum += train_loss
+        # The schedule has max_iter updates, at it = 0 ... max_iter - 1. At it == max_iter the loop used to train
+        # once more; only its validation is left, which now follows the last update (when eval_iters divides
+        # max_iter, as before).
+        if it < max_iter:
+            # train for one iteration
+            train_loss = train_iter(
+                model=train_model,
+                batch=next(train_batches),
+                optimizer=optimizer,
+                scheduler=scheduler,
+                loss_function=loss_fn,
+                scaler=scaler,
+                autocast_ctx=autocast_ctx,
+            )
+            train_loss_sum += train_loss
+            num_updates += 1
 
-        if it % 100 == 0:
-            print(f"[Iter {it}], Train loss: {train_loss}", flush=True)
+            if it % 100 == 0:
+                print(f"[Iter {it}], Train loss: {train_loss}", flush=True)
 
-        if it % args.eval_iters == 0:
+        # no second validation of the same weights (eval_iters == 1)
+        if it % args.eval_iters == 0 and num_updates > 0:
             # valdation
-            total_val_dice = 0
-            total_per_cls_val_dice = [0 for _ in range(num_classes)]
-            val_steps = 0
             seg_model.eval()
-            with torch.no_grad():
-                for val_data in val_loader:
-                    val_dice, val_per_cls_dice = val_iter(
-                        model=seg_model,
-                        batch=val_data,
-                        image_size=(args.image_size,) * 3,
-                        batch_size=args.batch_size,
-                        metric=dice_metric,
-                        overlap=0.,
-                        autocast_ctx=autocast_ctx,
-                    )
-
-                    total_val_dice += val_dice
-                    for i in range(num_classes):
-                        total_per_cls_val_dice[i] += val_per_cls_dice[i]
-                    val_steps += 1
-
-            avg_val_dice = total_val_dice / val_steps
-            avg_per_cls_val_dice = [total_per_cls_val_dice[i] / val_steps for i in range(num_classes)]
-            avg_train_loss = train_loss_sum / args.eval_iters
+            avg_val_dice, avg_per_cls_val_dice = evaluate(
+                model=seg_model,
+                loader=val_loader,
+                image_size=(args.image_size,) * 3,
+                batch_size=args.batch_size,
+                metric=dice_metric,
+                overlap=0.,
+                autocast_ctx=autocast_ctx,
+            )
+            # the first validation follows one update, the last one eval_iters - 1
+            avg_train_loss = train_loss_sum / num_updates
 
             train_loss_list.append(avg_train_loss)
             val_dice_list.append(avg_val_dice)
             val_per_cls_dice_list.append(avg_per_cls_val_dice)
             iters_list.append(it)
             train_loss_sum = 0
+            num_updates = 0
 
             print(f"[Iter {it}], Train loss: {avg_train_loss}, Val dice: {avg_val_dice}")
             print(f"Val per class dice: {avg_per_cls_val_dice}")
@@ -332,7 +384,8 @@ def do_finetune(feature_model, autocast_dtype, args):
             if avg_val_dice > best_val_dice:
                 best_val_dice = avg_val_dice
                 print(f"Saving best model with val dice: {best_val_dice} on iter: {it}")
-                torch.save(seg_model.state_dict(), args.output_dir + "/best_model.pth")
+                if distributed.is_main_process():
+                    torch.save(seg_model.state_dict(), args.output_dir + "/best_model.pth")
 
             # set back to train mode
             seg_model.train()
@@ -342,40 +395,30 @@ def do_finetune(feature_model, autocast_dtype, args):
                 else:
                     seg_model.feature_model.eval()
 
-        if it >= max_iter:
-            break
-
     # test
-    seg_model.load_state_dict(torch.load(args.output_dir + "/best_model.pth"))
+    if distributed.is_main_process():
+        seg_model.load_state_dict(torch.load(args.output_dir + "/best_model.pth"))
+    if num_ranks > 1:
+        # the other ranks have written no checkpoint: they take the best weights from rank zero
+        for tensor in seg_model.state_dict().values():
+            torch.distributed.broadcast(tensor, src=0)
     seg_model.eval()
 
-    total_test_dice = 0
-    total_per_cls_test_dice = [0 for _ in range(num_classes)]
-    test_steps = 0
-    seg_model.eval()
-    with torch.no_grad():
-        for test_data in test_loader:
-            test_dice, test_per_cls_dice = val_iter(
-                model=seg_model,
-                batch=test_data,
-                image_size=(args.image_size,) * 3,
-                batch_size=args.batch_size,
-                metric=dice_metric,
-                overlap=0.75,
-                autocast_ctx=autocast_ctx,
-            )
-
-            total_test_dice += test_dice
-            for i in range(num_classes):
-                total_per_cls_test_dice[i] += test_per_cls_dice[i]
-            test_steps += 1
-
-    avg_test_dice = total_test_dice / test_steps
-    avg_per_cls_test_dice = [total_per_cls_test_dice[i] / test_steps for i in range(num_classes)]
+    avg_test_dice, avg_per_cls_test_dice = evaluate(
+        model=seg_model,
+        loader=test_loader,
+        image_size=(args.image_size,) * 3,
+        batch_size=args.batch_size,
+        metric=dice_metric,
+        overlap=0.75,
+        autocast_ctx=autocast_ctx,
+    )
 
     print(f"Test dice: {avg_test_dice}")
     print(f"Test per class dice: {avg_per_cls_test_dice}")
 
+    if not distributed.is_main_process():
+        return  # rank zero alone writes the results
     with open(f'{args.output_dir}/results.json', 'w') as fp:
         json.dump({
             'iters_list': iters_list,
