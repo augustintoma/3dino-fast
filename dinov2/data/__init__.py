@@ -4,7 +4,7 @@
 # This code is licensed under the CC BY-NC-ND 4.0 license
 # found in the LICENSE file in the root directory of this source tree.
 
-from .adapters import DictDatasetWithEnumeratedTargets
+from .adapters import DictDatasetWithEnumeratedTargets, DictDatasetWithIndex
 from .loaders import make_data_loader, SamplerType, make_dataset_3d, make_classification_dataset_3d
 from .collate import collate_data_and_cast
 from .masking import MaskingGenerator3d

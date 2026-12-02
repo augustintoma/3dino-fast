@@ -7,6 +7,7 @@
 import logging
 from typing import Dict, Optional
 
+import numpy as np
 import torch
 from torch import nn
 from torchmetrics import MetricCollection
@@ -92,8 +93,14 @@ def evaluate_dict(
     metrics: Dict[str, MetricCollection],
     device: torch.device,
     criterion: Optional[nn.Module] = None,
-    return_preds: bool = False,
+    preds_key: Optional[str] = None,
 ):
+    """Evaluate the postprocessors on a data loader that yields dicts with 'image' and 'label'.
+
+    With preds_key, the predictions of that postprocessor (and of no other) are returned as well, once per
+    sample and sorted by sample ID, and its metrics are computed from them: the data loader then also has to
+    yield the sample IDs as 'index' (see DictDatasetWithIndex).
+    """
     model.eval()
     if criterion is not None:
         criterion.eval()
@@ -104,7 +111,7 @@ def evaluate_dict(
     metric_logger = MetricLogger(delimiter="  ")
     header = "Test:"
 
-    pred_dict = {}
+    index, preds, target = [], [], []
     for samples in metric_logger.log_every(data_loader, 10, header):
         outputs = model(samples['image'].to(device))
         targets = samples['label'].to(device)
@@ -118,10 +125,10 @@ def evaluate_dict(
             # print(metric_inputs['preds'].argmax(dim=1), metric_inputs['target'])
             metric.update(**metric_inputs)
 
-            if k not in pred_dict:
-                pred_dict[k] = {'preds': [], 'target': []}
-            pred_dict[k]['preds'].extend(metric_inputs['preds'])
-            pred_dict[k]['target'].extend(metric_inputs['target'])
+            if k == preds_key:
+                index.append(samples['index'].to(device))
+                preds.append(metric_inputs['preds'])
+                target.append(metric_inputs['target'])
 
     metric_logger.synchronize_between_processes()
     logger.info(f"Averaged stats: {metric_logger}")
@@ -129,9 +136,28 @@ def evaluate_dict(
     stats = {k: metric.compute() for k, metric in metrics.items()}
     metric_logger_stats = {k: meter.global_avg for k, meter in metric_logger.meters.items()}
 
-    if return_preds:
-        return metric_logger_stats, stats, pred_dict
+    if preds_key is not None:
+        index, preds, target = gather_by_sample_id(torch.cat(index), torch.cat(preds), torch.cat(target))
+        # one batch with every sample once: the metric accumulated above also counts the samples that a
+        # distributed sampler pads with
+        stats[preds_key] = metrics[preds_key].clone()(preds=preds.to(device), target=target.to(device))
+        return metric_logger_stats, stats, {'index': index, 'preds': preds, 'target': target}
     return metric_logger_stats, stats
+
+
+def gather_by_sample_id(sample_ids, *tensors):
+    """Gather per-sample tensors from all processes: one row per sample, sorted by sample ID, on the CPU.
+
+    A distributed sampler pads the dataset so that every process gets the same number of samples (which
+    all_gather needs), so some samples are evaluated twice: only their first occurrence is kept.
+    """
+    tensors = [sample_ids, *tensors]
+    if distributed.is_enabled():
+        tensors = [all_gather_and_flatten(tensor) for tensor in tensors]
+    tensors = [tensor.cpu() for tensor in tensors]
+    _, first = np.unique(tensors[0].numpy(), return_index=True)
+    first = torch.from_numpy(first)  # a batch of MONAI MetaTensors cannot be indexed with an array
+    return [tensor[first] for tensor in tensors]
 
 
 def all_gather_and_flatten(tensor_rank):

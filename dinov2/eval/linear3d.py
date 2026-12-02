@@ -18,7 +18,7 @@ import torch.nn as nn
 from torch.nn.parallel import DistributedDataParallel
 from fvcore.common.checkpoint import Checkpointer, PeriodicCheckpointer
 
-from dinov2.data import SamplerType, make_data_loader, make_classification_dataset_3d
+from dinov2.data import DictDatasetWithIndex, SamplerType, make_data_loader, make_classification_dataset_3d
 from dinov2.data.loaders import preprocessing_cache_dir
 from dinov2.data.transforms import make_classification_transform_3d
 import dinov2.distributed as distributed
@@ -279,12 +279,12 @@ def evaluate_linear_classifiers(
             postprocessors,
             metrics,
             torch.cuda.current_device(),
-            return_preds=True,
+            preds_key=best_classifier_on_val,
         )
 
     logger.info("")
     results_dict = {}
-    max_accuracy = 0
+    max_accuracy = -1  # below every accuracy: a classifier is selected even when all of them score 0
     best_classifier = ""
     for i, (classifier_string, metric) in enumerate(results_dict_temp.items()):
         logger.info(f"{prefixstring} -- Classifier: {classifier_string} * {metric}")
@@ -303,7 +303,7 @@ def evaluate_linear_classifiers(
         results_dict["best_classifier"] = {
             "name": best_classifier,
             "accuracy": max_accuracy,
-            "pred_dict": pred_dict[best_classifier]
+            "pred_dict": {k: v.tolist() for k, v in pred_dict.items()},  # json cannot write tensors
         }
 
     logger.info(f"best classifier: {results_dict['best_classifier']}")
@@ -409,8 +409,16 @@ def eval_linear(
         iteration = iteration + 1
 
     # load best model
-    best_iter = checkpointer.resume_or_load(f'{output_dir}/best_val.pth', resume=False).get("iteration", -1) + 1
-    logger.info("Final validation with iter {}".format(best_iter))
+    best_path = f'{output_dir}/best_val.pth'
+    if distributed.is_enabled():
+        # the main process may still be writing the checkpoint that the other processes are about to read
+        torch.distributed.barrier()
+    if os.path.isfile(best_path):
+        best_iter = checkpointer.resume_or_load(best_path, resume=False).get("iteration", -1) + 1
+        logger.info("Final validation with iter {}".format(best_iter))
+    else:
+        # no validation has run (eval_period is 0 or larger than max_iter): keep the final classifiers
+        logger.warning("No best checkpoint at {}, using the classifiers of the last iteration".format(best_path))
     val_results_dict = evaluate_linear_classifiers(
         feature_model=feature_model,
         linear_classifiers=remove_ddp_wrapper(linear_classifiers),
@@ -527,7 +535,7 @@ def run_eval_linear(
         persistent_workers=(num_workers > 0),
     )
     test_data_loader = make_data_loader(
-        dataset=test_dataset,
+        dataset=DictDatasetWithIndex(test_dataset),  # the sample IDs identify the test predictions
         batch_size=batch_size,
         num_workers=num_workers,
         sampler_type=SamplerType.DISTRIBUTED,
@@ -557,8 +565,7 @@ def run_eval_linear(
         classifier_fpath=classifier_fpath,
     )
 
-    # load best model
-    test_iter = checkpointer.resume_or_load(f'{output_dir}/best_val.pth', resume=False).get("iteration", -1) + 1
+    # eval_linear has loaded the best model
     logger.info(f"Testing on {dataset_name}")
 
     test_results_dict = test_on_datasets(
