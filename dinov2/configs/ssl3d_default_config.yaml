@@ -69,6 +69,12 @@ train:
   OFFICIAL_EPOCH_LENGTH: 1250
   cache_dataset: true
   gpu_augmentations: false
+  local_window:  # train from a part of the cache kept on the local disk (dinov2/data/local_window.py)
+    dir: null  # directory on the local disk that holds the window; null: read every sample from the cache itself
+    budget_gb: 0  # disk space the window may use, in GiB; 0: 90% of what is free when the copier starts
+    reuse: 1  # a volume only leaves the window after it was used this many times, on average
+    threads: 32  # number of cache files copied at the same time
+    chunks: 16384  # the volumes enter and leave the window in this many groups
   centering: sinkhorn_knopp
 student:
   arch: vit_large_3d

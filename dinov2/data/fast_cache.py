@@ -110,6 +110,9 @@ class FastNpyPretrainDataset(Dataset):
 
     ``transform`` is the pipeline of training. Its first ``skip_n_transforms`` transforms are the cached ones
     (``cache_n_trans`` of ``CacheNTransDataset``): the ``.npy`` files hold their result, so they are not run.
+
+    ``local_first`` (``dinov2.data.local_window.LocalFirst``) reads a file from its copy on the local disk when
+    there is one.
     """
 
     def __init__(
@@ -119,18 +122,27 @@ class FastNpyPretrainDataset(Dataset):
         skip_n_transforms: int = 0,
         output_dtype: Optional[torch.dtype] = torch.float32,
         use_mmap: bool = False,
+        local_first: Optional[Callable] = None,
     ) -> None:
         self.data = data
         self.transform = _extract_post_transforms(transform, skip_n=skip_n_transforms)
         self.output_dtype = output_dtype
         self.use_mmap = use_mmap
+        self.local_first = local_first
 
     def __len__(self) -> int:
         return len(self.data)
 
     def __getitem__(self, index: int) -> Any:
         item = self.data[index]
-        img = _load_npy_as_tensor(item["cached_image"], dtype=self.output_dtype, use_mmap=self.use_mmap)
+
+        def load(path: str) -> torch.Tensor:
+            return _load_npy_as_tensor(path, dtype=self.output_dtype, use_mmap=self.use_mmap)
+
+        if self.local_first is None:
+            img = load(item["cached_image"])
+        else:
+            img = self.local_first(item["cached_image"], load)
         if self.transform is not None:
             return self.transform(img)
         return img

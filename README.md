@@ -134,6 +134,49 @@ The summary names the number of parallel readers that was fastest and the number
 Training cannot read more samples per second than that from this storage: if it is far below what the GPUs consume (their batch size together, divided by the seconds of an iteration that does not wait for data), training is storage-bound.
 Files that were read before, by an earlier run or by training, may be served from memory and look faster than the storage is; `--cold` asks the kernel to drop each file from memory before it is read.
 
+### Training from slow storage with a small local disk
+
+Pretraining reads one cache file per sample, picked at random from the whole dataset.
+When the cache is on storage that is slow to read (a mounted bucket, a network file system) and the local SSD is too small to hold it, every sample is a cold read and the GPUs wait for the storage.
+For that case, set `train.local_window.dir` to a directory on the local disk:
+
+```shell
+PYTHONPATH=. python -m torch.distributed.launch --nproc_per_node 4 --master_port 29501 dinov2/train/train3d.py \
+  --config-file 'dinov2/configs/ssl3d_default_config.yaml' \
+  --output-dir 'path/to/output_dir' \
+  --cache-dir 'path/to/cache_dir' \
+  train.local_window.dir='/mnt/local_ssd/3dino_window'
+```
+
+Training then keeps a part of the cache, the window, in that directory and draws only volumes that are in it:
+
+- A copier process, which the first training process of a machine starts, copies the cache to the window in chunks of volumes. It reads every file once, from start to end, `train.local_window.threads` files at a time.
+- The data loader workers read the local copies. Training waits for the first chunk and never for the copier after that: it keeps drawing from what is there.
+- When the window is full (`train.local_window.budget_gb`; by default 90% of the free space), the oldest chunk whose volumes were used at least `train.local_window.reuse` times makes room for the next one. After the last chunk the copier starts over, in another order.
+
+The storage is then read once per pass, at the speed it has for whole files, instead of once per sample.
+How often a volume is used while it is in the window follows from the two speeds: if the GPUs consume samples 16 times faster than the storage delivers volumes, a volume is used about 16 times, with other random crops each time, before it leaves.
+The copier logs that number every minute, with its copy speed and the size of the window.
+
+What this changes for training: a batch is drawn from the volumes in the window instead of the whole dataset, the uses of a volume are close together in time, and the order of the samples depends on timing, so two runs do not see the same sequence.
+A higher `reuse` reads less from the storage. Without `train.local_window.dir` every sample is read from the cache, as before.
+
+The cache has to exist before (see above): the copier copies cache files, it does not build them. Both kinds of cache work, the `.pt` files of `cache-dir` and the `.npy` files of a `precached_datalist.json`.
+A copy gets its name when it is complete, and a volume whose copy is not in the window is read from the cache, so training reads the same data whatever the copier does.
+The window directory belongs to the copier, which removes what it finds there.
+
+To fill the window before training starts:
+
+```shell
+PYTHONPATH=. python dinov2/data/local_window.py \
+  --config-file 'dinov2/configs/ssl3d_default_config.yaml' \
+  --cache-dir 'path/to/cache_dir' \
+  --exit-when-full \
+  train.local_window.dir='/mnt/local_ssd/3dino_window'
+```
+
+Without `--exit-when-full` the script keeps the window rolling like the copier of a training job does; a training job that finds a copier at work uses it.
+
 ### High Resolution Adaptation
 
 To perform high resolution adaptation on the pretrained network, use the following command. 
@@ -147,6 +190,10 @@ PYTHONPATH=. python -m torch.distributed.launch --nproc_per_node 4 --master_port
 ```
 
 High-res adaption for 12500 iterations with a ViT-Large took approximately 1 day on 4 A100-80GB GPUs.
+
+This stage reads the same cache files as standard pretraining.
+With `train.local_window.dir` set to the directory standard pretraining used, the copier keeps the chunks that are there (the stage leaves out more small volumes; their copies go when their chunk does), so the stage starts with a full window.
+The stage is short: it draws 12500 x 64 samples per GPU, which is about as many samples as a large dataset has volumes. Reading each of them once from slow storage can take longer than the stage itself. With the window the stage sees fewer volumes, each several times: the number of samples divided by the uses per volume that the copier logs.
 
 ## Finetuning
 

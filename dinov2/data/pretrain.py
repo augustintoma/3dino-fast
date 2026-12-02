@@ -18,10 +18,13 @@ import random
 from monai.transforms import Compose, LoadImaged, ScaleIntensityRangePercentilesd, Lambdad
 import torch
 
+import dinov2.distributed as distributed
+
 from .augmentations import CropForegroundSwapSliceDims, DataAugmentationDINO3d
 from .collate import collate_crops_only, collate_data_and_cast
 from .gpu_augmentations import CPUCropOnlyDINO3d
 from .loaders import SamplerType, make_data_loader, make_dataset_3d
+from .local_window import LocalFirst, LocalWindowSampler, WindowIndex, WindowLayout, cache_sources, start_copier
 from .masking import MaskingGenerator3d
 
 
@@ -92,13 +95,26 @@ def make_pretrain_augmentation(cfg):
     )
 
 
+def local_window_layout(cfg):
+    """
+    The window of the cache on the local disk that cfg.train.local_window describes (dinov2/data/local_window.py).
+
+    Returns:
+        Its layout, or None if no directory is set: training then reads every sample from the cache itself.
+    """
+    window = cfg.train.get("local_window")
+    if not window or not window.get("dir"):
+        return None
+    return WindowLayout(window.dir, window.get("chunks", 16384))
+
+
 def make_pretrain_dataset(cfg, augment=True):
     """
     Creates the pretraining dataset described by the config.
 
     Args:
-        cfg: Training config (uses cfg.train.dataset_path, cfg.train.cache_dir, cfg.train.data_min_axis_size
-            and, if augment is True, cfg.crops).
+        cfg: Training config (uses cfg.train.dataset_path, cfg.train.cache_dir, cfg.train.data_min_axis_size,
+            cfg.train.local_window and, if augment is True, cfg.crops).
         augment: If False, the dataset stops after the cached preprocessing and returns the cached volume.
     Returns:
         The created dataset.
@@ -106,13 +122,35 @@ def make_pretrain_dataset(cfg, augment=True):
     # Compose the loading and intensity scaling here to cache transforms in monai persistent dataset
     cached = make_cached_preprocessing()
     transforms = cached + [make_pretrain_augmentation(cfg)] if augment else cached
+    layout = local_window_layout(cfg)
     return make_dataset_3d(
         dataset_path=cfg.train.dataset_path,
         cache_path=cfg.train.cache_dir,
         data_min_axis_size=cfg.train.data_min_axis_size,
         transform=Compose(transforms),
         cache_n_trans=len(cached),
+        local_first=None if layout is None else LocalFirst(layout),
     )
+
+
+def make_local_window_sampler(cfg, dataset, seed=0):
+    """
+    Creates the sampler that draws from the window of the cache on the local disk, and starts the copier that
+    fills the window (the first training process of a machine does; the copier ends with it).
+
+    Args:
+        cfg: Training config with cfg.train.local_window.dir set.
+        dataset: The pretraining dataset.
+        seed: Seed of the sampler.
+    Returns:
+        The created sampler.
+    """
+    layout = local_window_layout(cfg)
+    index = WindowIndex(cache_sources(dataset), layout.n_chunks)
+    if distributed.get_local_rank() == 0:
+        start_copier(cfg)
+    logger.info(f"sampler: local window in {layout.root}")
+    return LocalWindowSampler(layout=layout, index=index, seed=seed)
 
 
 def make_pretrain_collate(cfg, inputs_dtype):
@@ -151,6 +189,9 @@ def make_pretrain_data_loader(cfg, inputs_dtype, seed=0):
     """
     Creates the infinite pretraining data loader: dataset, collate function and sharded sampler.
 
+    With cfg.train.local_window.dir the sampler draws from the volumes whose cache files are on the local disk
+    at that moment, instead of from the whole dataset.
+
     Args:
         cfg: Training config.
         inputs_dtype: dtype the collated crops are cast to.
@@ -163,6 +204,9 @@ def make_pretrain_data_loader(cfg, inputs_dtype, seed=0):
     # setup data loader
     dataset = make_pretrain_dataset(cfg)
     sampler_type = SamplerType.SHARDED_INFINITE
+    sampler = None
+    if local_window_layout(cfg) is not None:
+        sampler = make_local_window_sampler(cfg, dataset, seed=seed)
     return make_data_loader(
         dataset=dataset,
         batch_size=cfg.train.batch_size_per_gpu,
@@ -170,6 +214,7 @@ def make_pretrain_data_loader(cfg, inputs_dtype, seed=0):
         shuffle=True,
         seed=seed,
         sampler_type=sampler_type,
+        sampler=sampler,
         sampler_advance=0,
         drop_last=True,
         persistent_workers=(cfg.train.num_workers > 0),

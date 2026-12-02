@@ -17,6 +17,7 @@ from monai.data import CacheNTransDataset, PersistentDataset
 import json
 
 from .fast_cache import FastNpyDictDataset, FastNpyPretrainDataset, is_precached_datalist
+from .local_window import LocalFirstCacheNTransDataset
 from .samplers import EpochSampler, InfiniteSampler, ShardedInfiniteSampler
 from .worker_seeding import seed_worker_transforms
 
@@ -74,6 +75,7 @@ def make_dataset_3d(
     data_min_axis_size: int,
     transform: Optional[Callable] = None,
     cache_n_trans: int = 5,
+    local_first: Optional[Callable] = None,
 ):
     """
     Creates a 3d input dataset with the specified parameters.
@@ -85,6 +87,8 @@ def make_dataset_3d(
         data_min_axis_size: The minimum size of the smallest axis of the data.
         transform: A transform to apply to images.
         cache_n_trans: The number of leading transforms whose result is cached on disk.
+        local_first: Reads a cache file from its copy in the local window when there is one
+            (dinov2.data.local_window.LocalFirst). None: every cache file is read from where it is.
     Returns:
         The created dataset.
     """
@@ -100,7 +104,13 @@ def make_dataset_3d(
 
     if is_precached_datalist(datalist):
         logger.info("Detected precached .npy manifest; using FastNpyPretrainDataset.")
-        dataset = FastNpyPretrainDataset(datalist, transform=transform, skip_n_transforms=cache_n_trans)
+        dataset = FastNpyPretrainDataset(
+            datalist, transform=transform, skip_n_transforms=cache_n_trans, local_first=local_first
+        )
+    elif local_first is not None:
+        dataset = LocalFirstCacheNTransDataset(
+            datalist, transform=transform, cache_n_trans=cache_n_trans, cache_dir=cache_path, local_first=local_first
+        )
     else:
         dataset = CacheNTransDataset(datalist, transform=transform, cache_n_trans=cache_n_trans, cache_dir=cache_path)
 
@@ -368,6 +378,7 @@ def make_data_loader(
     prefetch_factor: Optional[int] = None,
     collate_fn: Optional[Callable[[List[T]], Any]] = None,
     worker_init_fn: Optional[Callable[[int], None]] = _worker_init_fn,
+    sampler: Optional[Sampler] = None,
 ):
     """
     Creates a data loader with the specified parameters.
@@ -386,16 +397,18 @@ def make_data_loader(
         prefetch_factor: Number of batches loaded in advance by each worker (only used when num_workers > 0).
         collate_fn: Function that performs batch collation
         worker_init_fn: Worker init hook (defaults to thread capping + MONAI transform seeding).
+        sampler: A sampler to use as it is. The sampler arguments above are then ignored.
     """
 
-    sampler = _make_sampler(
-        dataset=dataset,
-        type=sampler_type,
-        shuffle=shuffle,
-        seed=seed,
-        size=sampler_size,
-        advance=sampler_advance,
-    )
+    if sampler is None:
+        sampler = _make_sampler(
+            dataset=dataset,
+            type=sampler_type,
+            shuffle=shuffle,
+            seed=seed,
+            size=sampler_size,
+            advance=sampler_advance,
+        )
 
     logger.info("using PyTorch data loader")
     loader_kwargs = dict(
