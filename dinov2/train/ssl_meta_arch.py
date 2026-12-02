@@ -18,6 +18,7 @@ from dinov2.utils.utils import has_batchnorms
 from dinov2.utils.param_groups import get_params_groups_with_decay, fuse_params_groups
 from dinov2.fsdp import get_fsdp_wrapper, ShardedGradScaler, get_fsdp_modules, reshard_fsdp_model
 
+from dinov2.data.gpu_augmentations import GPUDataAugmentationDINO3d, generate_masks_gpu
 from dinov2.models.vision_transformer import BlockChunk
 
 
@@ -162,6 +163,7 @@ class SSLMetaArch(nn.Module):
         # there is no backpropagation through the teacher, so no need for gradients
         for p in self.teacher.parameters():
             p.requires_grad = False
+        self.gpu_aug = GPUDataAugmentationDINO3d() if bool(cfg.train.get("gpu_augmentations", False)) else None
         logger.info(f"Student and Teacher are built: they are both {cfg.student.arch} network.")
 
     def forward(self, inputs):
@@ -181,12 +183,31 @@ class SSLMetaArch(nn.Module):
         global_crops = images["collated_global_crops"].cuda(non_blocking=True)
         local_crops = images["collated_local_crops"].cuda(non_blocking=True)
 
-        masks = images["collated_masks"].cuda(non_blocking=True)
-        mask_indices_list = images["mask_indices_list"].cuda(non_blocking=True)
-        n_masked_patches_tensor = images["n_masked_patches"].cuda(non_blocking=True)
-        n_masked_patches = mask_indices_list.shape[0]
-        upperbound = images["upperbound"]
-        masks_weight = images["masks_weight"].cuda(non_blocking=True)
+        if self.gpu_aug is not None:
+            global_crops, local_crops = self.gpu_aug(global_crops, local_crops)
+
+        if "collated_masks" in images:
+            masks = images["collated_masks"].cuda(non_blocking=True)
+            mask_indices_list = images["mask_indices_list"].cuda(non_blocking=True)
+            n_masked_patches_tensor = images["n_masked_patches"].cuda(non_blocking=True)
+            n_masked_patches = mask_indices_list.shape[0]
+            upperbound = images["upperbound"]
+            masks_weight = images["masks_weight"].cuda(non_blocking=True)
+        else:
+            n_tokens = (self.cfg.crops.global_crops_size // self.cfg.student.patch_size) ** 3
+            mask_dict = generate_masks_gpu(
+                batch_size=global_crops.shape[0],
+                n_tokens=n_tokens,
+                mask_ratio_tuple=tuple(self.cfg.ibot.mask_ratio_min_max),
+                mask_probability=self.cfg.ibot.mask_sample_probability,
+                device=global_crops.device,
+            )
+            masks = mask_dict["collated_masks"]
+            mask_indices_list = mask_dict["mask_indices_list"]
+            n_masked_patches_tensor = mask_dict["n_masked_patches"]
+            n_masked_patches = mask_indices_list.shape[0]
+            upperbound = mask_dict["upperbound"]
+            masks_weight = mask_dict["masks_weight"]
 
         n_local_crops_loss_terms = max(n_local_crops * n_global_crops, 1)
         n_global_crops_loss_terms = (n_global_crops - 1) * n_global_crops

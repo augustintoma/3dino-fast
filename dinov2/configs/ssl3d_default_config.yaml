@@ -68,6 +68,7 @@ train:
   num_workers: 32
   OFFICIAL_EPOCH_LENGTH: 1250
   cache_dataset: true
+  gpu_augmentations: false
   centering: sinkhorn_knopp
 student:
   arch: vit_large_3d

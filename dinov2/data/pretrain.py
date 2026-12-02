@@ -12,15 +12,20 @@ This module only depends on the data package, so it can be imported on machines 
 """
 
 from functools import partial
+import logging
 import random
 
 from monai.transforms import Compose, LoadImaged, ScaleIntensityRangePercentilesd, Lambdad
 import torch
 
 from .augmentations import CropForegroundSwapSliceDims, DataAugmentationDINO3d
-from .collate import collate_data_and_cast
+from .collate import collate_crops_only, collate_data_and_cast
+from .gpu_augmentations import CPUCropOnlyDINO3d
 from .loaders import SamplerType, make_data_loader, make_dataset_3d
 from .masking import MaskingGenerator3d
+
+
+logger = logging.getLogger("dinov2")
 
 
 def random_select_time(x):
@@ -63,9 +68,20 @@ def make_cached_preprocessing():
     ]
 
 
+def uses_gpu_augmentations(cfg):
+    """Whether the intensity filters, flips, rotations and iBOT masks are computed on the GPU, by the model."""
+    return bool(cfg.train.get("gpu_augmentations", False))
+
+
 def make_pretrain_augmentation(cfg):
-    """Random multi-crop augmentation applied to the cached volume every time it is sampled."""
-    return DataAugmentationDINO3d(
+    """
+    Random multi-crop augmentation applied to the cached volume every time it is sampled.
+
+    With cfg.train.gpu_augmentations the data loader workers only crop and resize; everything else is applied
+    to the whole batch on the GPU (GPUDataAugmentationDINO3d in the model).
+    """
+    augmentation = CPUCropOnlyDINO3d if uses_gpu_augmentations(cfg) else DataAugmentationDINO3d
+    return augmentation(
         cfg.crops.global_crops_in_slice_scale,
         cfg.crops.global_crops_cross_slice_scale,
         cfg.crops.local_crops_in_slice_scale,
@@ -101,7 +117,10 @@ def make_pretrain_dataset(cfg, augment=True):
 
 def make_pretrain_data_loader(cfg, inputs_dtype, seed=0):
     """
-    Creates the infinite pretraining data loader: dataset, masking collate and sharded sampler.
+    Creates the infinite pretraining data loader: dataset, collate function and sharded sampler.
+
+    The batches hold the collated crops and the iBOT masks. With cfg.train.gpu_augmentations they hold the
+    crops only, and the model draws the masks on the GPU.
 
     Args:
         cfg: Training config.
@@ -110,23 +129,25 @@ def make_pretrain_data_loader(cfg, inputs_dtype, seed=0):
     Returns:
         The created data loader.
     """
-    # setup data preprocessing
-    img_size = cfg.crops.global_crops_size
-    patch_size = cfg.student.patch_size
-    n_tokens = (img_size // patch_size) ** 3
-    mask_generator = MaskingGenerator3d(
-        input_size=(img_size // patch_size, img_size // patch_size, img_size // patch_size)
-    )
-
     # data collate
-    collate_fn = partial(
-        collate_data_and_cast,
-        mask_ratio_tuple=cfg.ibot.mask_ratio_min_max,
-        mask_probability=cfg.ibot.mask_sample_probability,
-        n_tokens=n_tokens,
-        mask_generator=mask_generator,
-        dtype=inputs_dtype,
-    )
+    if uses_gpu_augmentations(cfg):
+        logger.info("Using GPU-accelerated 3D augmentations and GPU iBOT masking (CPUCropOnlyDINO3d on CPU workers).")
+        collate_fn = partial(collate_crops_only, dtype=inputs_dtype)
+    else:
+        img_size = cfg.crops.global_crops_size
+        patch_size = cfg.student.patch_size
+        n_tokens = (img_size // patch_size) ** 3
+        mask_generator = MaskingGenerator3d(
+            input_size=(img_size // patch_size, img_size // patch_size, img_size // patch_size)
+        )
+        collate_fn = partial(
+            collate_data_and_cast,
+            mask_ratio_tuple=cfg.ibot.mask_ratio_min_max,
+            mask_probability=cfg.ibot.mask_sample_probability,
+            n_tokens=n_tokens,
+            mask_generator=mask_generator,
+            dtype=inputs_dtype,
+        )
 
     # setup data loader
     dataset = make_pretrain_dataset(cfg)

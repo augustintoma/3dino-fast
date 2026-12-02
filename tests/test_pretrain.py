@@ -14,6 +14,7 @@ import torch  # noqa: E402
 from dinov2.configs import dinov2_default_config_3d  # noqa: E402
 from dinov2.data.augmentations import CropForegroundSwapSliceDims, DataAugmentationDINO3d  # noqa: E402
 from dinov2.data.fast_preprocess import LoadScaleCropForeground3d  # noqa: E402
+from dinov2.data.gpu_augmentations import CPUCropOnlyDINO3d  # noqa: E402
 from dinov2.data.pretrain import make_pretrain_data_loader, make_pretrain_dataset  # noqa: E402
 
 
@@ -90,3 +91,22 @@ def test_pretrain_loader_yields_the_batch_layout_the_trainer_expects(workspace):
     assert batch["collated_masks"].shape == (2 * b, 8) and batch["collated_masks"].dtype == torch.bool
     assert batch["n_masked_patches"].item() == batch["mask_indices_list"].numel() == batch["masks_weight"].numel()
     assert isinstance(batch["upperbound"], int)
+
+
+def test_with_gpu_augmentations_the_workers_only_crop_and_the_batch_holds_no_masks(workspace):
+    cfg, _, _ = workspace
+    cfg.train.gpu_augmentations = True
+
+    # the cached preprocessing is the same; only what follows it changes
+    dataset = make_pretrain_dataset(cfg)
+    preprocess, augment = dataset.transform.transforms
+    assert dataset.cache_n_trans == 1 and isinstance(preprocess, LoadScaleCropForeground3d)
+    assert isinstance(augment, CPUCropOnlyDINO3d)
+
+    # the model augments the crops and draws the masks on the GPU, so the loader delivers the crops alone
+    batch = next(iter(make_pretrain_data_loader(cfg, inputs_dtype=torch.half, seed=0)))
+    b = cfg.train.batch_size_per_gpu
+    assert set(batch) == {"collated_global_crops", "collated_local_crops"}
+    assert batch["collated_global_crops"].shape == (2 * b, 1, 32, 32, 32)
+    assert batch["collated_local_crops"].shape == (8 * b, 1, 16, 16, 16)
+    assert batch["collated_global_crops"].dtype == batch["collated_local_crops"].dtype == torch.half
