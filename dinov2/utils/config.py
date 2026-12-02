@@ -44,8 +44,9 @@ def get_cfg_from_args_3d(args):
     default_cfg = OmegaConf.create(dinov2_default_config_3d)
     cfg = OmegaConf.load(args.config_file)
     cfg = OmegaConf.merge(default_cfg, cfg, OmegaConf.from_cli(args.opts))
-    if args.cache_dir is not None or "cache_dir" not in cfg.train:
-        cfg.train.cache_dir = args.cache_dir
+    # "None" is no directory: configs saved before --cache-dir could be omitted store it for "no cache"
+    cache_dir = args.cache_dir if args.cache_dir not in (None, "None") else cfg.train.get("cache_dir")
+    cfg.train.cache_dir = None if cache_dir == "None" else cache_dir
     return cfg
 
 

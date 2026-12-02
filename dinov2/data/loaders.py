@@ -42,7 +42,7 @@ def preprocessing_cache_dir(cache_path: Optional[str], task: str, dataset_name: 
     MONAI PersistentDataset keys cache files only on the datalist entry, so changing flags like
     --image-size or --resize-scale while reusing --cache-dir silently loads stale tensors.
     """
-    if cache_path is None:
+    if cache_path is None or cache_path == "None":  # "--cache-dir None" asks for no cache, not for ./None
         return None
 
     def _clean(val) -> str:
@@ -160,6 +160,8 @@ def make_segmentation_dataset_3d(
     train_data_ind = int(round(len(datalist['training']) * (dataset_percent / 100)))
 
     train_datalist = datalist['training'][:train_data_ind]
+    if not train_datalist:
+        raise ValueError(f"no training samples: dataset_percent={dataset_percent} of {len(datalist['training'])} cases")
     val_datalist = datalist['validation']
     test_datalist = datalist['test']
     logger.info(f"# of train samples: {len(train_datalist):,d}")
@@ -241,6 +243,8 @@ def make_classification_dataset_3d(
 
     train_data_ind = int(round(len(datalist['training']) * (dataset_percent / 100)))
     train_datalist = datalist['training'][:train_data_ind]
+    if not train_datalist:
+        raise ValueError(f"no training samples: dataset_percent={dataset_percent} of {len(datalist['training'])} cases")
     val_datalist = datalist['validation']
     test_datalist = datalist['test']
 

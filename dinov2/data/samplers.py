@@ -75,6 +75,13 @@ def _generate_randperm_indices(*, size: int, generator: torch.Generator):
         yield value
 
 
+def _check_every_process_gets_samples(sample_count: int, step: int) -> None:
+    # A process whose share of the samples is empty would wait forever: the iterators below never end, they
+    # just stop yielding.
+    if sample_count < step:
+        raise ValueError(f"an infinite sampler needs a sample per process: got {sample_count} for {step} process(es)")
+
+
 class InfiniteSampler(Sampler):
     def __init__(
         self,
@@ -92,6 +99,7 @@ class InfiniteSampler(Sampler):
         self._start = distributed.get_global_rank() if start is None else start
         self._step = distributed.get_global_size() if step is None else step
         self._advance = advance
+        _check_every_process_gets_samples(sample_count, self._step)
 
     def __iter__(self):
         if self._shuffle:
@@ -184,6 +192,7 @@ class ShardedInfiniteSampler(Sampler):
         self._shuffle_tensor_slice_fn = (
             _new_shuffle_tensor_slice if use_new_shuffle_tensor_slice else _shuffle_tensor_slice
         )
+        _check_every_process_gets_samples(sample_count, self._step)
 
     def __iter__(self):
         iter_count = self._advance // self._sample_count
