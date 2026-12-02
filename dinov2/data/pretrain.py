@@ -115,12 +115,41 @@ def make_pretrain_dataset(cfg, augment=True):
     )
 
 
-def make_pretrain_data_loader(cfg, inputs_dtype, seed=0):
+def make_pretrain_collate(cfg, inputs_dtype):
     """
-    Creates the infinite pretraining data loader: dataset, collate function and sharded sampler.
+    Creates the collate function of the pretraining loader.
 
     The batches hold the collated crops and the iBOT masks. With cfg.train.gpu_augmentations they hold the
     crops only, and the model draws the masks on the GPU.
+
+    Args:
+        cfg: Training config.
+        inputs_dtype: dtype the collated crops are cast to.
+    Returns:
+        The collate function.
+    """
+    if uses_gpu_augmentations(cfg):
+        logger.info("Using GPU-accelerated 3D augmentations and GPU iBOT masking (CPUCropOnlyDINO3d on CPU workers).")
+        return partial(collate_crops_only, dtype=inputs_dtype)
+    img_size = cfg.crops.global_crops_size
+    patch_size = cfg.student.patch_size
+    n_tokens = (img_size // patch_size) ** 3
+    mask_generator = MaskingGenerator3d(
+        input_size=(img_size // patch_size, img_size // patch_size, img_size // patch_size)
+    )
+    return partial(
+        collate_data_and_cast,
+        mask_ratio_tuple=cfg.ibot.mask_ratio_min_max,
+        mask_probability=cfg.ibot.mask_sample_probability,
+        n_tokens=n_tokens,
+        mask_generator=mask_generator,
+        dtype=inputs_dtype,
+    )
+
+
+def make_pretrain_data_loader(cfg, inputs_dtype, seed=0):
+    """
+    Creates the infinite pretraining data loader: dataset, collate function and sharded sampler.
 
     Args:
         cfg: Training config.
@@ -129,25 +158,7 @@ def make_pretrain_data_loader(cfg, inputs_dtype, seed=0):
     Returns:
         The created data loader.
     """
-    # data collate
-    if uses_gpu_augmentations(cfg):
-        logger.info("Using GPU-accelerated 3D augmentations and GPU iBOT masking (CPUCropOnlyDINO3d on CPU workers).")
-        collate_fn = partial(collate_crops_only, dtype=inputs_dtype)
-    else:
-        img_size = cfg.crops.global_crops_size
-        patch_size = cfg.student.patch_size
-        n_tokens = (img_size // patch_size) ** 3
-        mask_generator = MaskingGenerator3d(
-            input_size=(img_size // patch_size, img_size // patch_size, img_size // patch_size)
-        )
-        collate_fn = partial(
-            collate_data_and_cast,
-            mask_ratio_tuple=cfg.ibot.mask_ratio_min_max,
-            mask_probability=cfg.ibot.mask_sample_probability,
-            n_tokens=n_tokens,
-            mask_generator=mask_generator,
-            dtype=inputs_dtype,
-        )
+    collate_fn = make_pretrain_collate(cfg, inputs_dtype)
 
     # setup data loader
     dataset = make_pretrain_dataset(cfg)
