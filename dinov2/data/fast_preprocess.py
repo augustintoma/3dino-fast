@@ -31,6 +31,7 @@ import io
 import math
 import mmap
 import os
+from pathlib import Path
 import random
 import stat
 import sys
@@ -38,8 +39,9 @@ import tempfile
 import threading
 import warnings
 
-from monai.data import MetaTensor, NibabelReader
+from monai.data import ImageReader, ITKReader, MetaTensor, NibabelReader, PydicomReader
 from monai.transforms import ScaleIntensityRangePercentiles, Transform
+from monai.utils import MetaKeys
 from monai.transforms.utils_pytorch_numpy_unification import percentile
 import nibabel as nib
 from nibabel.arrayproxy import ArrayProxy
@@ -135,7 +137,10 @@ class LoadScaleCropForeground3d(Transform):
         """Returns the preprocessed tensor, or None if the item has to go through the original transforms."""
         path = _nifti_path(data)
         if path is None:
-            return None
+            try:
+                return self._convert_series(data)
+            except Exception:
+                return None  # as below
         loaded = _read_nifti(path)
         if loaded is None:
             return None
@@ -184,7 +189,51 @@ class LoadScaleCropForeground3d(Transform):
         box = [box[2 - axis] for axis in axes]
         return self._with_metadata(torch.from_numpy(output).unsqueeze(0), data["image"], shape, permutation, box)
 
-    def _with_metadata(self, output, image, shape, permutation, box):
+    def _convert_series(self, data):
+        """
+        A DICOM series: a directory that monai's loader reads as one volume, with its ITK or its pydicom reader.
+
+        The reader of the original transforms loads the series, exactly as it does for them, so the voxels, their
+        order and the geometry are the reader's. What the original transforms do with the loaded array afterwards
+        (the conversion to float32, the two percentiles, the scaling, the permutation and the crop) is done here in
+        one pass, as for a NIfTI file.
+        """
+        image = data.get("image") if isinstance(data, Mapping) else None
+        selected = _series_reader(self.fallback[0]._loader, image)
+        if selected is None:
+            return None
+        reader, filename = selected
+        loaded = reader.read(filename)
+        array, meta = reader.get_data(loaded)
+        channel = meta.get(MetaKeys.ORIGINAL_CHANNEL_DIM)
+        if not (isinstance(array, np.ndarray) and array.ndim == 3 and array.dtype.kind in "iuf"):
+            return None
+        if not (isinstance(channel, float) and math.isnan(channel)):  # only volumes without a channel axis
+            return None
+        shape = array.shape
+        if min(shape) == 0 or max(shape) > _MAX_AXIS_SIZE or array.dtype.itemsize > 8:
+            return None
+        spacing = dict(data)["spacing"]
+        permutation = CropForegroundSwapSliceDims.get_permutation(spacing if spacing is not None else shape[:3])
+        if permutation is None:
+            return None
+        axes = [p - 1 for p in permutation[1:]]
+
+        # indexed z, y, x like the stored voxels of a NIfTI file; for the ITK reader this is its image buffer
+        stored = _narrowed(np.ascontiguousarray(array.T))
+        if stored.dtype.kind in "iu" and stored.dtype.itemsize <= 2:
+            converted = self._small_integers(stored, None, axes)
+        else:
+            converted = self._floats(stored, None, None, None, axes)
+        if converted is None:
+            return None
+        output, box = converted
+        box = [box[2 - axis] for axis in axes]
+        return self._with_metadata(
+            torch.from_numpy(output).unsqueeze(0), image, shape, permutation, box, reader=_AlreadyRead(meta, array.ndim)
+        )
+
+    def _with_metadata(self, output, image, shape, permutation, box, reader=None):
         """
         Returns the converted voxels as the MetaTensor the original transforms return for this file: the metadata
         monai's reader takes from the header (with the corrections it applies), the affine moved by the crop, and
@@ -200,12 +249,16 @@ class LoadScaleCropForeground3d(Transform):
             shape: Shape of the stored volume.
             permutation: The permutation of the loaded (channel, x, y, z) tensor.
             box: Slices of the crop along the three spatial axes of the result.
+            reader: The reader that gives monai's loader the metadata of this volume without its voxels. The
+                header-only reader of a NIfTI file if None.
         Returns:
             The MetaTensor, or None if monai's loader would not read this file the way this transform did.
         """
         try:
             loader, select_frame, replace_nan, _, crop = self.fallback
-            twin = loader._loader(image, reader=_HeaderOnlyReader.like_the_reader_of(loader._loader, image))
+            if reader is None:
+                reader = _HeaderOnlyReader.like_the_reader_of(loader._loader, image)
+            twin = loader._loader(image, reader=reader)
             if not isinstance(twin, MetaTensor):
                 return None  # whatever the loader returns without metadata tracking, it is the loader's to return
             standin = MetaTensor(torch.zeros((), dtype=torch.float32).expand(1, *shape[:3]))
@@ -240,7 +293,8 @@ class LoadScaleCropForeground3d(Transform):
         size = 1 << (8 * native.itemsize)
         smallest = int(np.iinfo(native).min)
         sorted_stored = np.arange(smallest, smallest + size).astype(native)
-        sorted_loaded = _loaded_values(sorted_stored, header)  # what the loader returns for every stored value
+        # what the loader returns for every stored value; without a header the values are the loaded ones
+        sorted_loaded = sorted_stored.astype(np.float32) if header is None else _loaded_values(sorted_stored, header)
         if not np.isfinite(sorted_loaded).all():
             return None
         steps = np.diff(sorted_loaded)
@@ -285,7 +339,7 @@ class LoadScaleCropForeground3d(Transform):
 
     def _floats(self, stored, header, source, frame_index, axes):
         """Floating point data and wider integers: the arithmetic of the original transforms, slab by slab."""
-        slope, inter = _slope_and_intercept(header)
+        slope, inter = (1.0, 0.0) if header is None else _slope_and_intercept(header)
         with np.errstate(all="ignore"):
             if (slope, inter) == (1.0, 0.0):
                 loaded = stored if stored.dtype == np.dtype("<f4") else stored.astype(np.float32)
@@ -628,6 +682,54 @@ def _nifti_path(data):
     if not isinstance(path, str) or not path.endswith((".nii", ".nii.gz")):
         return None
     return path
+
+
+def _series_reader(loader, image):
+    """
+    The reader monai's loader selects for a DICOM series, with the file name as the loader passes it on.
+
+    Returns:
+        (reader, filename), or None if the image is not a directory or the loader would not read it with its ITK
+        or its pydicom reader.
+    """
+    if not isinstance(image, (str, os.PathLike)) or not loader.auto_select:
+        return None
+    filename = (f"{Path(image).expanduser()}",)
+    if not os.path.isdir(filename[0]):
+        return None
+    reader = next((reader for reader in loader.readers[::-1] if reader.verify_suffix(filename)), None)
+    return (reader, filename) if type(reader) in (ITKReader, PydicomReader) else None
+
+
+def _narrowed(stored):
+    """
+    The same integers in 16 bits if all of them fit. A reader returns the volume of a CT with a rescale intercept
+    as 32-bit integers; in 16 bits its conversion is the table lookup of _small_integers.
+    """
+    if stored.dtype.kind not in "iu" or stored.dtype.itemsize <= 2:
+        return stored
+    smallest, largest = int(stored.min()), int(stored.max())
+    for dtype in (np.int16, np.uint16):
+        if np.iinfo(dtype).min <= smallest and largest <= np.iinfo(dtype).max:
+            return stored.astype(dtype)
+    return stored
+
+
+class _AlreadyRead(ImageReader):
+    """Gives monai's loader the metadata of a volume that a reader has loaded already, without its voxels."""
+
+    def __init__(self, meta, n_dims):
+        super().__init__()
+        self.meta, self.n_dims = meta, n_dims
+
+    def verify_suffix(self, filename):
+        return True
+
+    def read(self, data, **kwargs):
+        return self  # anything but None: the loader takes None for a file that no reader could read
+
+    def get_data(self, img):
+        return np.zeros((1,) * self.n_dims, dtype=np.float32), self.meta  # only the number of dimensions counts
 
 
 def _read_nifti(path):

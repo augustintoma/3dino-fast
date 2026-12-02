@@ -15,3 +15,5 @@ scikit-learn
 torchio
 # optional: faster gzip decompression when the pretraining cache is built (zlib is used without it)
 isal
+# optional: reads DICOM series (MONAI uses it for a directory of DICOM files; pydicom is its slower alternative)
+itk

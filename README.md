@@ -109,6 +109,11 @@ For `.nii` and `.nii.gz` volumes the cached preprocessing is computed by `dinov2
 This also applies when the cache is built during training instead of beforehand.
 Decompression is faster with the optional `isal` package installed.
 
+A datalist entry can also point to a directory that holds one DICOM series (one file per slice).
+MONAI reads it with `itk` if that package is installed, and the same single-pass preprocessing is applied to the volume the reader returns.
+Without `itk` MONAI uses `pydicom`, which works but takes several times longer to read a series.
+`shape` and `spacing` of such an entry follow the loaded volume: columns, rows, slices.
+
 `tools/precache_3d.py` is a second way to prepare data ahead of training.
 By default (`--mode monai`) it writes the same cache files for pretraining, computed with the original chain of MONAI transforms; `dinov2/data/precache3d.py` above builds those files faster.
 With `--mode fast-npy` it stores the volumes as `.npy` files with a manifest, `precached_datalist.json`, that is given to training as `train.dataset_path`.
