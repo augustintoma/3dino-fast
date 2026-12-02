@@ -8,15 +8,11 @@ import argparse
 import logging
 import math
 import os
-from functools import partial
-from monai.transforms import Compose, LoadImaged, ScaleIntensityRangePercentilesd, Lambdad
-import random
 
 from fvcore.common.checkpoint import PeriodicCheckpointer
 import torch
 
-from dinov2.data import SamplerType, make_data_loader, make_dataset_3d
-from dinov2.data import collate_data_and_cast, DataAugmentationDINO3d, MaskingGenerator3d, CropForegroundSwapSliceDims
+from dinov2.data.pretrain import make_pretrain_data_loader
 import dinov2.distributed as distributed
 from dinov2.fsdp import FSDPCheckpointer
 from dinov2.logging import MetricLogger
@@ -168,72 +164,8 @@ def do_train(cfg, model, resume=False):
         max_to_keep=3,
     )
 
-    # setup data preprocessing
-    img_size = cfg.crops.global_crops_size
-    patch_size = cfg.student.patch_size
-    n_tokens = (img_size // patch_size) ** 3
-    mask_generator = MaskingGenerator3d(
-        input_size=(img_size // patch_size, img_size // patch_size, img_size // patch_size)
-    )
-
-    def random_select_time(x):
-        # if time axis exists, select random time slice
-        if x.shape[0] > 1:
-            t = random.randint(0, x.shape[0] - 1)
-            x = x[t:t + 1]
-        return x
-
-    # Compose the loading and intensity scaling here to cache transforms in monai persistent dataset
-    data_transform = Compose(
-            [
-                LoadImaged(keys=["image"], ensure_channel_first=True),
-                Lambdad(keys=["image"], func=random_select_time),
-                Lambdad(
-                    keys=["image"], func=lambda x: torch.nan_to_num(x, torch.nanmean(x).item())
-                ),  # replace NaNs with mean
-                ScaleIntensityRangePercentilesd(keys=["image"], lower=0.05, upper=99.95, b_min=-1, b_max=1, clip=True),
-                CropForegroundSwapSliceDims(select_fn=lambda x: x > -1),
-                DataAugmentationDINO3d(
-                    cfg.crops.global_crops_in_slice_scale,
-                    cfg.crops.global_crops_cross_slice_scale,
-                    cfg.crops.local_crops_in_slice_scale,
-                    cfg.crops.local_crops_cross_slice_scale,
-                    cfg.crops.local_crops_number,
-                    global_crops_size=cfg.crops.global_crops_size,
-                    local_crops_size=cfg.crops.local_crops_size,
-                )
-            ]
-        )
-
-    # data collate
-    collate_fn = partial(
-        collate_data_and_cast,
-        mask_ratio_tuple=cfg.ibot.mask_ratio_min_max,
-        mask_probability=cfg.ibot.mask_sample_probability,
-        n_tokens=n_tokens,
-        mask_generator=mask_generator,
-        dtype=inputs_dtype,
-    )
-
-    # setup data loader
-    dataset = make_dataset_3d(
-        dataset_path=cfg.train.dataset_path,
-        cache_path=cfg.train.cache_dir,
-        data_min_axis_size=cfg.train.data_min_axis_size,
-        transform=data_transform
-    )
-    sampler_type = SamplerType.SHARDED_INFINITE
-    data_loader = make_data_loader(
-        dataset=dataset,
-        batch_size=cfg.train.batch_size_per_gpu,
-        num_workers=cfg.train.num_workers,
-        shuffle=True,
-        seed=start_iter,
-        sampler_type=sampler_type,
-        sampler_advance=0,
-        drop_last=True,
-        collate_fn=collate_fn,
-    )
+    # setup data loader (transforms, cached dataset, collate and sampler are built in dinov2/data/pretrain.py)
+    data_loader = make_pretrain_data_loader(cfg, inputs_dtype=inputs_dtype, seed=start_iter)
 
     # training loop
     iteration = start_iter

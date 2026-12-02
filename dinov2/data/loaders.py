@@ -52,6 +52,7 @@ def make_dataset_3d(
     cache_path: str,
     data_min_axis_size: int,
     transform: Optional[Callable] = None,
+    cache_n_trans: int = 5,
 ):
     """
     Creates a 3d input dataset with the specified parameters.
@@ -61,6 +62,7 @@ def make_dataset_3d(
         cache_path: A path to a directory to cache the dataset.
         data_min_axis_size: The minimum size of the smallest axis of the data.
         transform: A transform to apply to images.
+        cache_n_trans: The number of leading transforms whose result is cached on disk.
     Returns:
         The created dataset.
     """
@@ -72,7 +74,7 @@ def make_dataset_3d(
 
     # filter overly small data
     datalist = [x for x in datalist if min(x['shape'][:3]) > data_min_axis_size]
-    dataset = CacheNTransDataset(datalist, transform=transform, cache_n_trans=5, cache_dir=cache_path)
+    dataset = CacheNTransDataset(datalist, transform=transform, cache_n_trans=cache_n_trans, cache_dir=cache_path)
 
     # Aggregated datasets do not expose (yet) these attributes, so add them.
     if not hasattr(dataset, "transform"):
