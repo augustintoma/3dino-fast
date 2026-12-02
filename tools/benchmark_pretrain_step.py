@@ -20,6 +20,13 @@ With CUDA the step is the one of do_train on the model of the config, in a singl
 ViT stands in for the model and the device side of the gpu pipeline runs on the CPU: step and total times are
 then CPU numbers that say nothing about a GPU. What the pass without workers measures does not depend on it.
 
+The data loader delivers in rounds: its workers each finish a batch of volumes at about the same time, and with
+train.crop_sets_per_volume above 1 each of these holds that many training batches. The loop gets the batches of
+a round without waiting and then waits for the next round. A run therefore times a whole number of rounds:
+--iterations is rounded up to a multiple of the number of workers times the crop sets per volume. Fewer
+iterations than a round can miss the wait altogether, and any part of a round has more or less than its share of
+the waiting.
+
 Cache entries that are missing are built before anything is timed. A resident set size includes the pages a
 forked worker still shares with the main process, so the sizes of the processes add up to more than is in use.
 
@@ -113,10 +120,10 @@ def get_args_parser():
     )
     parser.add_argument(
         "--iterations", type=int, default=20,
-        help="timed iterations per run; the workers deliver one batch each in turn, so use a multiple of them",
+        help="timed iterations per run, rounded up to whole rounds of the data loader (workers x crop sets per volume)",
     )
     parser.add_argument(
-        "--warmup", type=int, help="untimed iterations (default: at least 3, enough to consume worker prefetch)",
+        "--warmup", type=int, help="untimed iterations (default: one round of the data loader, at least 3)",
     )
     parser.add_argument(
         "--worker-free-batches", type=int, default=2,
@@ -434,11 +441,24 @@ def _summary(values):
     }
 
 
+def loader_round(cfg, num_workers):
+    """Number of training batches in a round of the data loader, in which every worker delivers a batch of volumes."""
+    return max(1, num_workers) * crop_sets_per_volume(cfg)
+
+
 def run_loop(cfg, num_workers, step, iterations, warmup):
-    """Run warmup + iterations training iterations on a new data loader and return what was measured."""
+    """Run warmup + iterations training iterations on a new data loader and return what was measured.
+
+    The timed iterations are rounded up to a whole number of rounds of the data loader. The workers finish a batch
+    of volumes each at about the same time, so the loop gets the training batches of a round without waiting and
+    then waits for the next round. Where the timed iterations start in a round does not matter then: every wait
+    is timed once per round.
+    """
+    round_size = loader_round(cfg, num_workers)
+    iterations = math.ceil(iterations / round_size) * round_size
     if warmup is None:
-        # The training loader prefetches one worker batch per worker. Each holds this many training batches.
-        warmup = max(3, num_workers * crop_sets_per_volume(cfg))
+        # the first round has the start of the workers in it
+        warmup = max(3, round_size)
     loader = make_loader(cfg, num_workers)
     on_cuda = isinstance(step, TrainingStep)
     if on_cuda:
@@ -470,6 +490,7 @@ def run_loop(cfg, num_workers, step, iterations, warmup):
         "num_workers": num_workers,
         "warmup": warmup,
         "iterations": iterations,
+        "loader_round": round_size,
         "first_batch_s": first_batch_s,
         "data_wait_ms": _summary(wait_ms),
         "step_ms": _summary(step_ms) if step is not None else None,
@@ -518,6 +539,7 @@ def benchmark(args):
             "local_crops_number": cfg.crops.local_crops_number,
             "inputs_dtype": str(inputs_dtype(cfg)),
             "warmup": args.warmup,
+            "iterations": args.iterations,
         },
         "cache": {"directory": cfg.train.cache_dir, "volumes": n_volumes, "built": n_built},
         "pipelines": {},
@@ -569,8 +591,8 @@ def print_report(report):
             f"Cache reads average {voxels['volume']:.2f}M voxels per sample."
         )
         print(
-            "  workers  warmup  wait ms: mean  median     p90   step ms  total ms  wait/total  samples/s  first batch s"
-            "  RSS MB: main  worker max  CUDA MB"
+            "  workers  warmup  timed  wait ms: mean  median     p90   step ms  total ms  wait/total  samples/s"
+            "  first batch s  RSS MB: main  worker max  CUDA MB"
         )
         for run in pipeline["runs"]:
             wait = run["data_wait_ms"]
@@ -582,10 +604,16 @@ def print_report(report):
             }
             cells = {key: "-" if value is None else f"{value:.0f}" for key, value in cells.items()}
             print(
-                f"  {run['num_workers']:7d} {run['warmup']:7d} {wait['mean']:14.0f} {wait['median']:7.0f} {wait['p90']:7.0f} "
+                f"  {run['num_workers']:7d} {run['warmup']:7d} {run['iterations']:6d} "
+                f"{wait['mean']:14.0f} {wait['median']:7.0f} {wait['p90']:7.0f} "
                 f"{cells['step']:>9s} {run['total_ms']['mean']:9.0f} {run['data_wait_fraction']:11.0%} "
                 f"{run['samples_per_s']:10.2f} {run['first_batch_s']:14.1f} {cells['main']:>13s} "
                 f"{cells['worker']:>11s} {cells['cuda']:>8s}"
+            )
+        if any(run["iterations"] != config["iterations"] for run in pipeline["runs"]):
+            print(
+                f"  timed iterations: {config['iterations']} were asked for, rounded up to whole rounds of the data "
+                "loader (workers x crop sets per volume)"
             )
 
 

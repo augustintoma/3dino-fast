@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
@@ -29,6 +30,21 @@ TINY = [
 ]
 BATCH_SIZE = 2
 CROP_VOXELS = 2 * 32**3 + 8 * 16**3
+READ_SECONDS = 0.2
+
+
+class SlowReads(torch.utils.data.Dataset):
+    """A dataset on slow storage: every read of a volume takes READ_SECONDS longer."""
+
+    def __init__(self, dataset):
+        self.dataset = dataset
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, index):
+        time.sleep(READ_SECONDS)
+        return self.dataset[index]
 
 
 def _run(output_dir, *options):
@@ -62,6 +78,7 @@ def _check_run(run, iterations, with_step):
 
 def test_cpu_run_reports_wait_step_and_memory_for_both_pipelines(tmp_path, capsys):
     report = _run(tmp_path, "--device", "cpu", "--num-workers", "0,2", "--iterations", "3", "--warmup", "1")
+    assert report["config"]["iterations"] == 3
 
     # without CUDA the report has to say that its step times are CPU numbers of a stand-in model
     assert report["device"] == "cpu"
@@ -93,9 +110,12 @@ def test_cpu_run_reports_wait_step_and_memory_for_both_pipelines(tmp_path, capsy
 
         assert [run["num_workers"] for run in pipeline["runs"]] == [0, 2]
         for run in pipeline["runs"]:
-            _check_run(run, iterations=3, with_step=True)
+            # two workers deliver two batches per round, so three iterations become four
+            _check_run(run, iterations=4 if run["num_workers"] == 2 else 3, with_step=True)
+            assert run["loader_round"] == max(1, run["num_workers"])
             assert run["cuda_peak_allocated_mb"] is None
         assert f"{name} pipeline" in printed
+    assert "timed iterations: 3 were asked for" in printed
 
     # in the gpu pipeline the transform is the ten crop resizes and little else
     gpu, standard = (report["pipelines"][name]["worker_free"]["per_sample_cpu_ms"] for name in ("gpu", "standard"))
@@ -126,13 +146,33 @@ def test_repeated_crop_sets_are_accounted_for_in_worker_and_loader_timings(tmp_p
     assert profile["voxels_per_sample"]["volume"] == sum(volumes[i].numel() for i in reads) / profile["samples"]
     assert profile["voxels_per_sample"]["resize_out"] == CROP_VOXELS
 
+    # A round of two workers is two worker batches, which are six training batches.
     iterations = []
     run = bench.run_loop(cfg, 2, lambda batch, iteration: iterations.append(iteration), iterations=2, warmup=None)
-    assert run["warmup"] == 2 * 3
-    assert iterations == list(range(run["warmup"] + 2))
+    assert run["loader_round"] == run["warmup"] == run["iterations"] == 2 * 3
+    assert iterations == list(range(run["warmup"] + run["iterations"]))
     assert len(run["worker_peak_rss_mb"]) == 2
     if sys.platform == "linux":
         assert all(rss > 0 for rss in run["worker_peak_rss_mb"])
+
+
+# iterations asked for and timed: a round and a half of two workers, and a third of a round of their crop sets
+@pytest.mark.parametrize("crop_sets, iterations, timed", [(1, 3, 4), (3, 2, 6)])
+def test_reported_throughput_is_what_slow_storage_can_deliver(tmp_path, monkeypatch, crop_sets, iterations, timed):
+    cfg = bench.pipeline_config(_tiny_config(tmp_path), "gpu")
+    cfg.train.crop_sets_per_volume = crop_sets
+    bench.populate_cache(cfg, num_workers=0)
+    make_dataset_3d = pretrain.make_dataset_3d
+    monkeypatch.setattr(pretrain, "make_dataset_3d", lambda **kwargs: SlowReads(make_dataset_3d(**kwargs)))
+
+    # A worker reads a volume in READ_SECONDS at best and makes crop_sets samples from it. Both workers have their
+    # batches ready at the same time, so the loop takes a round of them without waiting and then waits for the
+    # next: timed over a part of a round, the loader seems to deliver more than the storage can.
+    workers = 2
+    limit = workers * crop_sets / READ_SECONDS
+    run = bench.run_loop(cfg, workers, None, iterations=iterations, warmup=None)
+    assert run["iterations"] == timed
+    assert 0.5 * limit < run["samples_per_s"] <= limit
 
 
 def test_batches_of_both_pipelines_have_the_layout_the_model_step_reads(tmp_path):
