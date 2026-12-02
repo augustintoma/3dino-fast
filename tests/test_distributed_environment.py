@@ -11,6 +11,11 @@ def clean_environment(monkeypatch):
     for name in list(os.environ):
         if name.startswith("SLURM_") or name in distributed._TORCH_DISTRIBUTED_ENV_VARS:
             monkeypatch.delenv(name)
+    yield
+    # export() writes the variables of the process group to os.environ itself, so monkeypatch does not remove
+    # them: left there, they would be the environment of every test that runs after this one
+    for name in distributed._TORCH_DISTRIBUTED_ENV_VARS:
+        os.environ.pop(name, None)
 
 
 def slurm_step(monkeypatch):
