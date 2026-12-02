@@ -291,7 +291,8 @@ PYTHONPATH=. torchrun --nproc_per_node 4 --master_port 29501 dinov2/eval/segment
 
 `--batch-size` is then the batch size of each GPU and the learning rate is used as given; `--epochs` times `--epoch-length` remains the number of updates.
 The gradients are averaged over the GPUs, every validation and test case is counted once, and only the first process writes `best_model.pth` and `results.json`.
-The training cases are divided among the processes: when their number is not a multiple of the number of processes, the remainder is not used.
+Every pass over the training cases is dealt out among the processes in a new random order, so every case is used once per pass, also when their number is not a multiple of the number of processes.
+With fewer training cases than processes, or than `--batch-size`, the list is filled up with copies of its first cases, which are then used more often than the others.
 
 ### Adding custom segmentation datasets
 
