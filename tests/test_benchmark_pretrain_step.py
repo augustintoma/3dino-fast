@@ -118,6 +118,7 @@ def test_cpu_run_reports_wait_step_and_memory_for_both_pipelines(tmp_path, capsy
             assert run["cuda_peak_allocated_mb"] is None
         assert f"{name} pipeline" in printed
     assert "timed iterations: 3 were asked for" in printed
+    assert "fewer than 10 rounds of the data loader were timed" in printed
 
     # in the gpu pipeline the transform is the ten crop resizes and little else
     gpu, standard = (report["pipelines"][name]["worker_free"]["per_sample_cpu_ms"] for name in ("gpu", "standard"))
@@ -156,6 +157,31 @@ def test_repeated_crop_sets_are_accounted_for_in_worker_and_loader_timings(tmp_p
     assert len(run["worker_peak_rss_mb"]) == 2
     if sys.platform == "linux":
         assert all(rss > 0 for rss in run["worker_peak_rss_mb"])
+
+
+@pytest.mark.parametrize(
+    "asked, round_size, timed",
+    [
+        (None, 1, 20),  # without workers ten rounds are ten iterations, which is too few
+        (None, 3, 30),
+        (None, 32 * 4, 1280),
+        (20, 8, 24),
+        (96, 32, 96),
+        (2, 6, 6),
+    ],
+)
+def test_a_run_times_whole_rounds_and_ten_of_them_unless_asked_otherwise(asked, round_size, timed):
+    assert bench.timed_iterations(asked, round_size) == timed
+
+
+def test_default_run_times_ten_rounds_and_has_no_note_on_them(tmp_path, capsys):
+    report = _run(tmp_path, "--device", "cpu", "--data-only", "--pipeline", "gpu", "--num-workers", "0,3")
+    assert report["config"]["iterations"] is None
+    runs = report["pipelines"]["gpu"]["runs"]
+    assert [(run["loader_round"], run["iterations"]) for run in runs] == [(1, 20), (3, 30)]
+    printed = capsys.readouterr().out
+    assert "were asked for" not in printed
+    assert "fewer than" not in printed
 
 
 # iterations asked for and timed: a round and a half of two workers, and a third of a round of their crop sets

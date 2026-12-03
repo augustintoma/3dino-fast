@@ -27,6 +27,11 @@ a round without waiting and then waits for the next round. A run therefore times
 iterations than a round can miss the wait altogether, and any part of a round has more or less than its share of
 the waiting.
 
+Batches that take unequal times break this pattern up: some rounds are longer than others, and the timed
+iterations can begin with more batches waiting in the data loader than they end with, or with fewer. The fewer
+rounds a run times, the further its samples per second can be from what the loader keeps up. A run therefore
+times 10 rounds unless --iterations asks for something else, and the table says when a run timed fewer.
+
 Cache entries that are missing are built before anything is timed. A resident set size includes the pages a
 forked worker still shares with the main process, so the sizes of the processes add up to more than is in use.
 
@@ -35,10 +40,11 @@ Examples:
     python tools/benchmark_pretrain_step.py --output-dir /tmp/pretrain_step \
         --synthetic-volumes 32 --num-workers 0,2,4 train.batch_size_per_gpu=16
 
-    # training machine: config, datalist and cache directory of training, on one GPU
+    # training machine: config, datalist and cache directory of training, on one GPU;
+    # the 10 rounds of 32 workers are 320 timed iterations
     python tools/benchmark_pretrain_step.py --output-dir /tmp/pretrain_step \
         --config-file dinov2/configs/ssl3d_default_config.yaml --cache-dir path/to/cache_dir \
-        --num-workers 32 --iterations 96
+        --num-workers 32
 """
 
 from __future__ import annotations
@@ -93,6 +99,9 @@ CPU_NOTE = (
 )
 DATA_ONLY_NOTE = "No model step: the loop only takes batches, which shows what the data loader can deliver."
 
+# rounds of the data loader a run times when --iterations is not given
+ROUNDS = 10
+
 
 def _shapes(text):
     return [tuple(int(size) for size in shape.split("x")) for shape in text.split(",")]
@@ -119,8 +128,9 @@ def get_args_parser():
         help="worker counts, one run each (default: train.num_workers)",
     )
     parser.add_argument(
-        "--iterations", type=int, default=20,
-        help="timed iterations per run, rounded up to whole rounds of the data loader (workers x crop sets per volume)",
+        "--iterations", type=int,
+        help="timed iterations per run, rounded up to whole rounds of the data loader, which are workers x crop sets "
+        f"per volume iterations each (default: {ROUNDS} rounds, at least 20 iterations)",
     )
     parser.add_argument(
         "--warmup", type=int, help="untimed iterations (default: one round of the data loader, at least 3)",
@@ -446,16 +456,24 @@ def loader_round(cfg, num_workers):
     return max(1, num_workers) * crop_sets_per_volume(cfg)
 
 
+def timed_iterations(asked, round_size):
+    """Timed iterations of a run: those asked for, or ROUNDS rounds and at least 20, as whole rounds."""
+    if asked is None:
+        asked = max(20, ROUNDS * round_size)
+    return math.ceil(asked / round_size) * round_size
+
+
 def run_loop(cfg, num_workers, step, iterations, warmup):
     """Run warmup + iterations training iterations on a new data loader and return what was measured.
 
-    The timed iterations are rounded up to a whole number of rounds of the data loader. The workers finish a batch
-    of volumes each at about the same time, so the loop gets the training batches of a round without waiting and
-    then waits for the next round. Where the timed iterations start in a round does not matter then: every wait
-    is timed once per round.
+    The timed iterations are rounded up to a whole number of rounds of the data loader. Workers that each finish a
+    batch of volumes at about the same time give the loop the training batches of a round without waiting and then
+    make it wait for the next round: every wait is then timed once per round, wherever in a round the timed
+    iterations start. Without a number of iterations the run times ROUNDS rounds, which evens out rounds of
+    unequal length.
     """
     round_size = loader_round(cfg, num_workers)
-    iterations = math.ceil(iterations / round_size) * round_size
+    iterations = timed_iterations(iterations, round_size)
     if warmup is None:
         # the first round has the start of the workers in it
         warmup = max(3, round_size)
@@ -615,10 +633,16 @@ def print_report(report):
                 f"{run['samples_per_s']:10.2f} {run['first_batch_s']:14.1f} {cells['main']:>13s} "
                 f"{cells['worker']:>11s} {cells['cuda']:>8s}"
             )
-        if any(run["iterations"] != config["iterations"] for run in pipeline["runs"]):
+        asked = config["iterations"]
+        if asked is not None and any(run["iterations"] != asked for run in pipeline["runs"]):
             print(
-                f"  timed iterations: {config['iterations']} were asked for, rounded up to whole rounds of the data "
-                "loader (workers x crop sets per volume)"
+                f"  timed iterations: {asked} were asked for, rounded up to whole rounds of the data loader "
+                "(workers x crop sets per volume)"
+            )
+        if any(run["iterations"] < ROUNDS * run["loader_round"] for run in pipeline["runs"]):
+            print(
+                f"  fewer than {ROUNDS} rounds of the data loader were timed: samples/s can be far from what the "
+                "loader keeps up when its batches take unequal times"
             )
 
 
