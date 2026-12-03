@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import json
+import multiprocessing
 import os
 import subprocess
 import sys
@@ -173,6 +175,23 @@ def test_reported_throughput_is_what_slow_storage_can_deliver(tmp_path, monkeypa
     run = bench.run_loop(cfg, workers, None, iterations=iterations, warmup=None)
     assert run["iterations"] == timed
     assert 0.5 * limit < run["samples_per_s"] <= limit
+
+
+def test_workers_of_a_run_are_stopped_when_it_returns(tmp_path):
+    cfg = bench.pipeline_config(_tiny_config(tmp_path), "gpu")
+    bench.populate_cache(cfg, num_workers=0)
+    before = multiprocessing.active_children()
+
+    # A short run is over before the garbage collector runs on its own. Workers that only a collection stops would
+    # then still be there in the next run, and stopping them late takes 5 seconds each.
+    gc.collect()
+    gc.disable()
+    try:
+        run = bench.run_loop(cfg, 2, None, iterations=2, warmup=None)
+    finally:
+        gc.enable()
+    assert len(run["worker_peak_rss_mb"]) == 2
+    assert [child for child in multiprocessing.active_children() if child not in before] == []
 
 
 def test_batches_of_both_pipelines_have_the_layout_the_model_step_reads(tmp_path):

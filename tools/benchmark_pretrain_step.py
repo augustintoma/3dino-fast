@@ -502,7 +502,12 @@ def run_loop(cfg, num_workers, step, iterations, warmup):
         "worker_peak_rss_mb": [_status_mb(worker.pid, "VmHWM") for worker in workers],
         "cuda_peak_allocated_mb": torch.cuda.max_memory_allocated() / 2**20 if on_cuda else None,
     }
-    del data, batches, loader  # stops the workers, which would otherwise run into the next measurement
+    # MONAI keeps the error of an image reader that is not installed in a reference cycle with the frames of the
+    # calls that built the transforms, and one of these frames holds the loader. Until that cycle is collected
+    # the del below would not stop the workers: they would run on into the next measurement, and the garbage
+    # collector would stop them somewhere in it, which takes 5 seconds per worker.
+    gc.collect()
+    del data, batches, loader  # stops the workers
     return result
 
 
